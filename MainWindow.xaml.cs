@@ -779,10 +779,10 @@ public sealed partial class MainWindow : Window
 
         // Transport
         bool playing = _mediaPlayer?.IsPlaying == true;
-        menu.Items.Add(MakeItem(playing ? "Pause" : "Play", playing ? "\uE769" : "\uE768", PlayPause_Click, "Space"));
-        menu.Items.Add(MakeItem("Stop", "\uE71A", Stop_Click, "S"));
-        menu.Items.Add(MakeItem("Previous", "\uE892", Prev_Click, "P"));
-        menu.Items.Add(MakeItem("Next", "\uE893", Next_Click, "N"));
+        menu.Items.Add(MakeItem(playing ? "Pause" : "Play", playing ? "\uE769" : "\uE768", PlayPause_Click));
+        menu.Items.Add(MakeItem("Stop", "\uE71A", Stop_Click));
+        menu.Items.Add(MakeItem("Previous", "\uE892", Prev_Click));
+        menu.Items.Add(MakeItem("Next", "\uE893", Next_Click));
         menu.Items.Add(new MenuFlyoutSeparator());
 
         // Playback submenu
@@ -790,31 +790,31 @@ public sealed partial class MainWindow : Window
         playbackSub.Items.Add(BuildTitleSubmenu());
         playbackSub.Items.Add(BuildChapterSubmenu());
         playbackSub.Items.Add(new MenuFlyoutSeparator());
-        playbackSub.Items.Add(MakeItem("Faster (+0.25×)  ]", null, SpeedFaster_Click));
-        playbackSub.Items.Add(MakeItem("Normal (1.00×)  =", null, SpeedReset_Click));
-        playbackSub.Items.Add(MakeItem("Slower (−0.25×)  [", null, SpeedSlower_Click));
+        playbackSub.Items.Add(MakeItem("Faster (+0.25×)", null, SpeedFaster_Click));
+        playbackSub.Items.Add(MakeItem("Normal (1.00×)", null, SpeedReset_Click));
+        playbackSub.Items.Add(MakeItem("Slower (−0.25×)", null, SpeedSlower_Click));
         playbackSub.Items.Add(new MenuFlyoutSeparator());
-        playbackSub.Items.Add(MakeItem("Jump +10s  Right", null, JumpForward_Click));
-        playbackSub.Items.Add(MakeItem("Jump −10s  Left", null, JumpBackward_Click));
-        playbackSub.Items.Add(MakeItem("Go to Time...  Ctrl+T", null, GoToTime_Click));
+        playbackSub.Items.Add(MakeItem("Jump +10s", null, JumpForward_Click));
+        playbackSub.Items.Add(MakeItem("Jump −10s", null, JumpBackward_Click));
+        playbackSub.Items.Add(MakeItem("Go to Time...", null, GoToTime_Click));
         playbackSub.Items.Add(MakeItem(MenuABLoop.Text, null, ABLoop_Click));
-        playbackSub.Items.Add(MakeItem("Next Frame  E", null, NextFrame_Click));
+        playbackSub.Items.Add(MakeItem("Next Frame", null, NextFrame_Click));
         menu.Items.Add(playbackSub);
 
         // Audio submenu
         var audioSub = new MenuFlyoutSubItem { Text = "Audio" };
-        audioSub.Items.Add(CloneTrackSubmenu("Audio Track  B", _mediaPlayer?.AudioTrackDescription, _mediaPlayer?.AudioTrack ?? -1, id => { _mediaPlayer?.SetAudioTrack(id); RefreshAllDynamicMenus(); }));
+        audioSub.Items.Add(CloneTrackSubmenu("Audio Track", _mediaPlayer?.AudioTrackDescription, _mediaPlayer?.AudioTrack ?? -1, id => { _mediaPlayer?.SetAudioTrack(id); RefreshAllDynamicMenus(); }));
         audioSub.Items.Add(BuildAudioDeviceSubmenu());
         audioSub.Items.Add(BuildStereoSubmenu());
         audioSub.Items.Add(new MenuFlyoutSeparator());
-        audioSub.Items.Add(MakeItem("Delay +50 ms  K", null, AudioDelayPlus_Click));
-        audioSub.Items.Add(MakeItem("Delay −50 ms  J", null, AudioDelayMinus_Click));
+        audioSub.Items.Add(MakeItem("Delay +50 ms", null, AudioDelayPlus_Click));
+        audioSub.Items.Add(MakeItem("Delay −50 ms", null, AudioDelayMinus_Click));
         audioSub.Items.Add(MakeItem("Reset Delay (0 ms)", null, AudioDelayReset_Click));
         audioSub.Items.Add(new MenuFlyoutSeparator());
-        audioSub.Items.Add(MakeItem("Volume +5%  Up", null, VolUp_Click));
-        audioSub.Items.Add(MakeItem("Volume −5%  Down", null, VolDown_Click));
-        audioSub.Items.Add(MakeItem(_mediaPlayer?.Mute == true ? "Unmute  M" : "Mute  M", "\uE74F", Mute_Click));
-        audioSub.Items.Add(MakeItem("Audio Equalizer...  Ctrl+E", "\uE9E9", ToggleEqualizer_Click));
+        audioSub.Items.Add(MakeItem("Volume +5%", null, VolUp_Click));
+        audioSub.Items.Add(MakeItem("Volume −5%", null, VolDown_Click));
+        audioSub.Items.Add(MakeItem(_mediaPlayer?.Mute == true ? "Unmute" : "Mute", "\uE74F", Mute_Click));
+        audioSub.Items.Add(MakeItem("Audio Equalizer...", "\uE9E9", ToggleEqualizer_Click));
         menu.Items.Add(audioSub);
 
         // Video submenu (no icons mixed with tick marks; toggles grouped at the end)
@@ -825,7 +825,7 @@ public sealed partial class MainWindow : Window
         videoSub.Items.Add(BuildCropSubmenu());
         videoSub.Items.Add(BuildDeinterlaceSubmenu());
         videoSub.Items.Add(new MenuFlyoutSeparator());
-        videoSub.Items.Add(MakeItem("Take Snapshot  Shift+S", null, Snapshot_Click));
+        videoSub.Items.Add(MakeItem("Take Snapshot", null, Snapshot_Click));
         videoSub.Items.Add(new MenuFlyoutSeparator());
         var aotToggle = new ToggleMenuFlyoutItem { Text = "Always on Top", IsChecked = _overlappedPresenter?.IsAlwaysOnTop == true };
         aotToggle.Click += (_, _) => { MenuAlwaysOnTop.IsChecked = aotToggle.IsChecked; ToggleAlwaysOnTop_Click(this, new RoutedEventArgs()); };
@@ -835,10 +835,10 @@ public sealed partial class MainWindow : Window
         // Subtitle submenu
         var subSub = new MenuFlyoutSubItem { Text = "Subtitle" };
         subSub.Items.Add(MakeItem("Add Subtitle File...", "\uE8E5", AddSubtitle_Click));
-        subSub.Items.Add(CloneTrackSubmenu("Sub Track  V", _mediaPlayer?.SpuDescription, _mediaPlayer?.Spu ?? -1, id => { _mediaPlayer?.SetSpu(id); RefreshAllDynamicMenus(); }));
+        subSub.Items.Add(CloneTrackSubmenu("Sub Track", _mediaPlayer?.SpuDescription, _mediaPlayer?.Spu ?? -1, id => { _mediaPlayer?.SetSpu(id); RefreshAllDynamicMenus(); }));
         subSub.Items.Add(new MenuFlyoutSeparator());
-        subSub.Items.Add(MakeItem("Delay +50 ms  H", null, SubDelayPlus_Click));
-        subSub.Items.Add(MakeItem("Delay −50 ms  G", null, SubDelayMinus_Click));
+        subSub.Items.Add(MakeItem("Delay +50 ms", null, SubDelayPlus_Click));
+        subSub.Items.Add(MakeItem("Delay −50 ms", null, SubDelayMinus_Click));
         subSub.Items.Add(MakeItem("Reset Delay (0 ms)", null, SubDelayReset_Click));
         menu.Items.Add(subSub);
 
@@ -848,15 +848,14 @@ public sealed partial class MainWindow : Window
         menu.Items.Add(MakeItem(
             _isFullscreen ? "Leave Fullscreen" : "Fullscreen",
             _isFullscreen ? "\uE73F" : "\uE740",
-            (_, _) => SetFullscreen(!_isFullscreen),
-            "F"));
+            (_, _) => SetFullscreen(!_isFullscreen)));
 
         var viewSub = new MenuFlyoutSubItem { Text = "View" };
-        var plToggle = new ToggleMenuFlyoutItem { Text = "Playlist  Ctrl+L", IsChecked = PlaylistSplitView.IsPaneOpen };
+        var plToggle = new ToggleMenuFlyoutItem { Text = "Playlist", IsChecked = PlaylistSplitView.IsPaneOpen };
         plToggle.Click += TogglePlaylist_Click;
         viewSub.Items.Add(plToggle);
 
-        var minToggle = new ToggleMenuFlyoutItem { Text = "Minimal Interface  Ctrl+H", IsChecked = MenuMinimal.IsChecked };
+        var minToggle = new ToggleMenuFlyoutItem { Text = "Minimal Interface", IsChecked = MenuMinimal.IsChecked };
         minToggle.Click += (_, _) => { MenuMinimal.IsChecked = minToggle.IsChecked; ToggleMinimal_Click(this, new RoutedEventArgs()); };
         viewSub.Items.Add(minToggle);
 
@@ -875,15 +874,15 @@ public sealed partial class MainWindow : Window
         menu.Items.Add(new MenuFlyoutSeparator());
 
         var openSub = new MenuFlyoutSubItem { Text = "Open Media" };
-        openSub.Items.Add(MakeItem("Open File...  Ctrl+O", "\uE8E5", OpenFile_Click));
-        openSub.Items.Add(MakeItem("Open Folder...  Ctrl+F", "\uE8B7", OpenFolder_Click));
+        openSub.Items.Add(MakeItem("Open File...", "\uE8E5", OpenFile_Click));
+        openSub.Items.Add(MakeItem("Open Folder...", "\uE8B7", OpenFolder_Click));
         openSub.Items.Add(MakeItem("Open Disc...", "\uE958", OpenDisc_Click));
-        openSub.Items.Add(MakeItem("Open Network Stream...  Ctrl+N", "\uE774", OpenNetwork_Click));
+        openSub.Items.Add(MakeItem("Open Network Stream...", "\uE774", OpenNetwork_Click));
         openSub.Items.Add(new MenuFlyoutSeparator());
         openSub.Items.Add(BuildRecentSubmenu());
         menu.Items.Add(openSub);
 
-        menu.Items.Add(MakeItem("Quit", "\uE7E8", Quit_Click, "Ctrl+Q"));
+        menu.Items.Add(MakeItem("Quit", "\uE7E8", Quit_Click));
         return menu;
     }
 
@@ -976,9 +975,9 @@ public sealed partial class MainWindow : Window
         return sub;
     }
 
-    private static MenuFlyoutItem MakeItem(string text, string? glyph, RoutedEventHandler handler, string? rightHint = null)
+    private static MenuFlyoutItem MakeItem(string text, string? glyph, RoutedEventHandler handler)
     {
-        var item = new MenuFlyoutItem { Text = rightHint != null ? $"{text}    ({rightHint})" : text };
+        var item = new MenuFlyoutItem { Text = text };
         if (glyph != null) item.Icon = new FontIcon { Glyph = glyph };
         item.Click += handler;
         return item;
@@ -1004,7 +1003,7 @@ public sealed partial class MainWindow : Window
 
     private MenuFlyoutSubItem BuildAspectSubmenu()
     {
-        var sub = new MenuFlyoutSubItem { Text = "Aspect Ratio  A" };
+        var sub = new MenuFlyoutSubItem { Text = "Aspect Ratio" };
         for (int i = 0; i < AspectOptions.Length; i++)
         {
             int idx = i;
@@ -1017,7 +1016,7 @@ public sealed partial class MainWindow : Window
 
     private MenuFlyoutSubItem BuildCropSubmenu()
     {
-        var sub = new MenuFlyoutSubItem { Text = "Crop  C" };
+        var sub = new MenuFlyoutSubItem { Text = "Crop" };
         for (int i = 0; i < CropOptions.Length; i++)
         {
             int idx = i;
@@ -1030,7 +1029,7 @@ public sealed partial class MainWindow : Window
 
     private MenuFlyoutSubItem BuildZoomSubmenu()
     {
-        var sub = new MenuFlyoutSubItem { Text = "Zoom  Z" };
+        var sub = new MenuFlyoutSubItem { Text = "Zoom" };
         for (int i = 0; i < ZoomOptions.Length; i++)
         {
             int idx = i;

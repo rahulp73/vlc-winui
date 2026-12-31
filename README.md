@@ -10,7 +10,8 @@ git clone --recurse-submodules --shallow-submodules <your-repo-url>
 cd vlc-winui
 .\setup.ps1   # Initializes submodule if needed, installs portable .NET 8 SDK, restores pinned NuGet packages
 .\build.ps1   # Generates Assets\ from external/vlc, builds win-x64 app, merges resources.pri
-.\run.ps1     # Launches VLC WinUI
+.\run.ps1      # Launches VLC WinUI
+.\package.ps1  # Builds Release & compiles dist\VLC-WinUI-1.0.0-Setup.exe (Inno Setup)
 ```
 
 ## 100% Disposable / Portable Setup

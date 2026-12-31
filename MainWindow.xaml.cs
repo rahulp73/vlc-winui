@@ -4,6 +4,7 @@ using System.Collections.ObjectModel;
 using System.IO;
 using System.Linq;
 using System.Numerics;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using LibVLCSharp.Platforms.Windows;
@@ -50,6 +51,10 @@ public sealed partial class MainWindow : Window
     private long _fsEnteredAt;
     private bool _wasMaximized;
     private bool _wasPlaylistOpen;
+    private static readonly PropertyInfo? ProtectedCursorProp =
+        typeof(UIElement).GetProperty("ProtectedCursor", BindingFlags.Instance | BindingFlags.NonPublic);
+    private InputCursor? _blankCursor;
+    private bool _isCursorHidden;
 
     private readonly ObservableCollection<PlaylistItem> _allItems = new();
     private readonly ObservableCollection<PlaylistItem> _visibleItems = new();
@@ -202,6 +207,11 @@ public sealed partial class MainWindow : Window
         SeekSlider.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(SeekSlider_PointerPressed), true);
         SeekSlider.AddHandler(UIElement.PointerReleasedEvent, new PointerEventHandler(SeekSlider_PointerReleased), true);
 
+        this.Activated += (_, args) =>
+        {
+            if (args.WindowActivationState == WindowActivationState.Deactivated)
+                SetCursorHidden(false);
+        };
         this.Closed += MainWindow_Closed;
     }
 
@@ -280,6 +290,11 @@ public sealed partial class MainWindow : Window
         PlayPauseIcon.Glyph = "\uE769";
         MenuPlayPause.Text = "Pause";
         ShowIdleScreen((_mediaPlayer?.VideoTrackCount ?? 0) <= 0);
+        if (_isFullscreen && _controlsVisibleInFs)
+        {
+            _fsHideTimer.Stop();
+            _fsHideTimer.Start();
+        }
         RefreshAllDynamicMenus();
         UpdateTitle();
     }
@@ -288,6 +303,7 @@ public sealed partial class MainWindow : Window
     {
         PlayPauseIcon.Glyph = "\uE768";
         MenuPlayPause.Text = "Play";
+        _fsHideTimer.Stop();
         if (_isFullscreen) SetFullscreenControlsVisible(true);
     }
 
@@ -762,6 +778,8 @@ public sealed partial class MainWindow : Window
     // ==================== RIGHT-CLICK CONTEXT MENU (Full Classic VLC!) ====================
     private void VideoHost_RightTapped(object sender, RightTappedRoutedEventArgs e)
     {
+        SetCursorHidden(false);
+        _fsHideTimer.Stop();
         var menu = BuildVideoContextMenu();
         menu.Opened += (_, _) => _fsHideTimer.Stop();
         menu.Closed += (_, _) =>
@@ -1407,7 +1425,7 @@ public sealed partial class MainWindow : Window
         DwmSetWindowAttribute(_hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, ref value, sizeof(int));
     }
 
-    private Brush GetThemeBrush(string key)
+    private Brush? GetThemeBrush(string key)
     {
         string themeKey = RootGrid.ActualTheme == ElementTheme.Light ? "Light" : "Dark";
         if (Application.Current.Resources.ThemeDictionaries.TryGetValue(themeKey, out object? dictObj)
@@ -1417,7 +1435,39 @@ public sealed partial class MainWindow : Window
         {
             return themedBrush;
         }
-        return (Brush)Application.Current.Resources[key];
+        return Application.Current.Resources.TryGetValue(key, out object? fallbackObj)
+            ? fallbackObj as Brush
+            : null;
+    }
+
+    private void SetCursorHidden(bool hidden)
+    {
+        if (_isCursorHidden == hidden || ProtectedCursorProp == null) return;
+        try
+        {
+            if (hidden)
+            {
+                if (_blankCursor == null)
+                {
+                    string exeName = Path.GetFileName(Environment.ProcessPath ?? "VlcWinUI.exe");
+                    _blankCursor = InputDesktopResourceCursor.CreateFromModule(exeName, 101);
+                }
+                ProtectedCursorProp.SetValue(RootGrid, _blankCursor);
+                ProtectedCursorProp.SetValue(VideoHost, _blankCursor);
+                ProtectedCursorProp.SetValue(VideoView, _blankCursor);
+            }
+            else
+            {
+                ProtectedCursorProp.SetValue(RootGrid, null);
+                ProtectedCursorProp.SetValue(VideoHost, null);
+                ProtectedCursorProp.SetValue(VideoView, null);
+            }
+            _isCursorHidden = hidden;
+        }
+        catch (Exception ex)
+        {
+            Log($"Cursor toggle failed: {ex.Message}");
+        }
     }
 
     private void ToggleFullscreen_Click(object sender, RoutedEventArgs e) => SetFullscreen(!_isFullscreen);
@@ -1459,9 +1509,9 @@ public sealed partial class MainWindow : Window
             PlaylistBtn.IsChecked = false;
             MenuPlaylist.IsChecked = false;
 
-            // Use opaque black root + lightweight translucent brush (no per-frame Acrylic blur over SwapChainPanel)
+            // Opaque black root during fullscreen; apply frosted Acrylic glass brush after presenter settles
             RootGrid.Background = _blackBrush;
-            ControlBar.Background = GetThemeBrush("FullscreenControlBarBrush");
+            ControlBar.BorderBrush = GetThemeBrush("CardStrokeColorDefaultBrush") ?? ControlBar.BorderBrush;
 
             DockedBarRow.Height = new GridLength(0);
             Grid.SetRow(ControlBar, 0);
@@ -1479,13 +1529,16 @@ public sealed partial class MainWindow : Window
             ControlBar.Opacity = 0;
             ControlBar.IsHitTestVisible = false;
             ControlBar.Translation = new Vector3(0, 16, 0);
+            if (_mediaPlayer?.IsPlaying == true)
+                SetCursorHidden(true);
 
             _appWindow.SetPresenter(AppWindowPresenterKind.FullScreen);
 
-            // Re-attach transitions after presenter settles; if paused/idle, gently reveal floating controls
+            // Re-attach transitions & frosted Acrylic glass after presenter settles
             DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
             {
                 if (_isDisposed || seq != _fullscreenTransitionSeq || !_isFullscreen) return;
+                ControlBar.Background = GetThemeBrush("FullscreenControlBarBrush");
                 ControlBar.OpacityTransition = _barOpacityTransition;
                 ControlBar.TranslationTransition = _barTranslationTransition;
                 if (_mediaPlayer?.IsPlaying != true)
@@ -1495,6 +1548,7 @@ public sealed partial class MainWindow : Window
         else
         {
             _fsHideTimer.Stop();
+            SetCursorHidden(false);
 
             // Restore overlapped presenter + maximize state cleanly
             _appWindow.SetPresenter(AppWindowPresenterKind.Overlapped);
@@ -1507,6 +1561,7 @@ public sealed partial class MainWindow : Window
 
             RootGrid.Background = _transparentBrush;
             ControlBar.Background = GetThemeBrush("TransportBarAcrylicBrush");
+            ControlBar.BorderBrush = GetThemeBrush("DividerStrokeColorDefaultBrush") ?? ControlBar.BorderBrush;
 
             TitleBarRow.Height = new GridLength(_isDense ? 30 : 36);
             MenuBarHost.Visibility = MenuMinimal.IsChecked ? Visibility.Collapsed : Visibility.Visible;
@@ -1546,6 +1601,17 @@ public sealed partial class MainWindow : Window
 
     private void SetFullscreenControlsVisible(bool visible)
     {
+        if (!visible)
+        {
+            if (_isDialogOpen || VisualTreeHelper.GetOpenPopupsForXamlRoot(RootGrid.XamlRoot).Count > 0)
+                return;
+            SetCursorHidden(_isFullscreen && _mediaPlayer?.IsPlaying == true);
+        }
+        else
+        {
+            SetCursorHidden(false);
+        }
+
         if (_controlsVisibleInFs == visible) return;
         _controlsVisibleInFs = visible;
         ControlBar.Opacity = visible ? 1 : 0;
@@ -1974,6 +2040,8 @@ public sealed partial class MainWindow : Window
     private async Task<ContentDialogResult> ShowDialogAsync(string title, object content, string? primary, string close)
     {
         _isDialogOpen = true;
+        SetCursorHidden(false);
+        _fsHideTimer.Stop();
         try
         {
             var dlg = new ContentDialog { Title = title, Content = content, CloseButtonText = close, XamlRoot = RootGrid.XamlRoot };
@@ -2192,6 +2260,8 @@ public sealed partial class MainWindow : Window
     private void MainWindow_Closed(object sender, WindowEventArgs args)
     {
         _isDisposed = true;
+        SetCursorHidden(false);
+        _blankCursor?.Dispose();
         _fsHideTimer.Stop();
         _osdHideTimer.Stop();
         _dwmTransitionRestoreTimer.Stop();

@@ -28,6 +28,58 @@ function Write-PngAsIco([string]$PngPath, [string]$IcoPath) {
     [System.IO.File]::WriteAllBytes($IcoPath, $out)
 }
 
+function Add-BlankCursorResource([string]$ExePath) {
+    # Injects a 32x32 1-bpp transparent cursor (RT_CURSOR=1 id=1, RT_GROUP_CURSOR=12 id=101)
+    # directly into VlcWinUI.exe so InputDesktopResourceCursor.CreateFromModule works natively
+    # without replacing MSBuild's embedded icon, manifest, or version info.
+    if (-not ("BlankCurInjector" -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class BlankCurInjector {
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr BeginUpdateResource(string pFileName, bool bDeleteExistingResources);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool UpdateResource(IntPtr hUpdate, IntPtr lpType, IntPtr lpName, ushort wLanguage, byte[] lpData, uint cbData);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool EndUpdateResource(IntPtr hUpdate, bool fDiscard);
+
+    public static void Inject(string exePath) {
+        // RT_CURSOR body: 4-byte hotspot (0,0) + 40-byte BITMAPINFOHEADER + 8-byte palette + 128-byte XOR + 128-byte AND = 308 bytes
+        byte[] cur = new byte[308];
+        BitConverter.GetBytes((uint)40).CopyTo(cur, 4);    // biSize
+        BitConverter.GetBytes(32).CopyTo(cur, 8);          // biWidth
+        BitConverter.GetBytes(64).CopyTo(cur, 12);         // biHeight (XOR + AND)
+        BitConverter.GetBytes((ushort)1).CopyTo(cur, 16);  // biPlanes
+        BitConverter.GetBytes((ushort)1).CopyTo(cur, 18);  // biBitCount
+        BitConverter.GetBytes((uint)256).CopyTo(cur, 24);  // biSizeImage
+        cur[48] = 0xFF; cur[49] = 0xFF; cur[50] = 0xFF;    // palette[1] = white
+        for (int i = 180; i < 308; i++) cur[i] = 0xFF;     // AND mask = 1 (fully transparent)
+
+        // RT_GROUP_CURSOR body: NEWHEADER (6) + RESDIR (14) = 20 bytes
+        byte[] grp = new byte[20];
+        BitConverter.GetBytes((ushort)2).CopyTo(grp, 2);   // resType = CURSOR
+        BitConverter.GetBytes((ushort)1).CopyTo(grp, 4);   // resCount = 1
+        BitConverter.GetBytes((ushort)32).CopyTo(grp, 6);  // wWidth
+        BitConverter.GetBytes((ushort)64).CopyTo(grp, 8);  // wHeight (2*32 for cursor RESDIR)
+        BitConverter.GetBytes((ushort)1).CopyTo(grp, 10);  // wPlanes
+        BitConverter.GetBytes((ushort)1).CopyTo(grp, 12);  // wBitCount
+        BitConverter.GetBytes((uint)308).CopyTo(grp, 14);  // dwBytesInRes
+        BitConverter.GetBytes((ushort)1).CopyTo(grp, 18);  // nID = 1
+
+        IntPtr h = BeginUpdateResource(exePath, false);
+        if (h == IntPtr.Zero) throw new InvalidOperationException("BeginUpdateResource failed: " + Marshal.GetLastWin32Error());
+        bool ok1 = UpdateResource(h, (IntPtr)1, (IntPtr)1, 0, cur, (uint)cur.Length);
+        bool ok2 = UpdateResource(h, (IntPtr)12, (IntPtr)101, 0, grp, (uint)grp.Length);
+        bool ok3 = EndUpdateResource(h, !(ok1 && ok2));
+        if (!(ok1 && ok2 && ok3)) throw new InvalidOperationException("UpdateResource failed: " + Marshal.GetLastWin32Error());
+    }
+}
+"@
+    }
+    [BlankCurInjector]::Inject($ExePath)
+}
+
 $VlcIconDir = Join-Path $Root "external\vlc\share\icons\256x256"
 $AssetsDir = Join-Path $Root "Assets"
 if (-not (Test-Path (Join-Path $VlcIconDir "vlc.png")) -or -not (Test-Path (Join-Path $VlcIconDir "vlc-xmas.png"))) {
@@ -41,11 +93,16 @@ Copy-Item (Join-Path $VlcIconDir "vlc-xmas.png") $XmasPng -Force
 Write-PngAsIco $ConePng (Join-Path $AssetsDir "vlc_cone.ico")
 Write-PngAsIco $XmasPng (Join-Path $AssetsDir "vlc_xmas.ico")
 
+# Remove any stale obj\app.res from earlier approach
+Remove-Item (Join-Path $Root "obj\app.res"), (Join-Path $Root "obj\app.rc"), (Join-Path $Root "obj\blank.cur") -Force -ErrorAction SilentlyContinue
+
 Write-Host "==> Building VlcWinUI (Debug | win-x64 | unpackaged)..."
 & $Dotnet build (Join-Path $Root "VlcWinUI.csproj") -c Debug -r win-x64 --no-restore
 if ($LASTEXITCODE -ne 0) { throw "dotnet build failed ($LASTEXITCODE)" }
 
 $OutDir = Join-Path $Root "bin\Debug\net8.0-windows10.0.19041.0\win-x64"
+Add-BlankCursorResource (Join-Path $OutDir "VlcWinUI.exe")
+
 $MakePri = Join-Path $Root ".nuget\microsoft.windows.sdk.buildtools\10.0.26100.1742\bin\10.0.26100.0\x64\makepri.exe"
 if (Test-Path $MakePri) {
     $Stage = Join-Path $Root "obj\pri_stage"

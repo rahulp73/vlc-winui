@@ -16,14 +16,24 @@
                                   TintColor="#202020"
                                   TintOpacity="0.78"
                                   FallbackColor="#E8202020" />
-                    <SolidColorBrush x:Key="FullscreenControlBarBrush" Color="#D6202020" />
+                    <AcrylicBrush x:Key="FullscreenControlBarBrush"
+                                  TintColor="#202020"
+                                  TintOpacity="0.52"
+                                  TintLuminosityOpacity="0.68"
+                                  FallbackColor="#CC202020" />
+                    <SolidColorBrush x:Key="OsdBadgeBrush" Color="#D6202020" />
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="Light">
                     <AcrylicBrush x:Key="TransportBarAcrylicBrush"
                                   TintColor="#F3F3F3"
                                   TintOpacity="0.78"
                                   FallbackColor="#E8F3F3F3" />
-                    <SolidColorBrush x:Key="FullscreenControlBarBrush" Color="#DCF3F3F3" />
+                    <AcrylicBrush x:Key="FullscreenControlBarBrush"
+                                  TintColor="#F3F3F3"
+                                  TintOpacity="0.52"
+                                  TintLuminosityOpacity="0.76"
+                                  FallbackColor="#CCF3F3F3" />
+                    <SolidColorBrush x:Key="OsdBadgeBrush" Color="#DCF3F3F3" />
                 </ResourceDictionary>
             </ResourceDictionary.ThemeDictionaries>
         </ResourceDictionary>

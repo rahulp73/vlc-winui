@@ -3,15 +3,19 @@
 .dotnet_home/
 .nuget/
 
-# Build outputs
+# Build & installer outputs
 bin/
 obj/
+dist/
 
 # Generated at build time from the external/vlc git submodule
 Assets/
 
-# Downloaded installer script (fetched by setup.ps1)
+# Downloaded helper tools (fetched by setup.ps1 / package.ps1)
 tools/dotnet-install.ps1
+tools/inno/
+tools/*.zip
+tools/*.nupkg
 
 # Portable runtime user data & logs
 recent.txt

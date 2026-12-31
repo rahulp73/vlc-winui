@@ -464,7 +464,7 @@
                                 Margin="24"
                                 Padding="14,8"
                                 CornerRadius="8"
-                                Background="{ThemeResource FullscreenControlBarBrush}"
+                                Background="{ThemeResource OsdBadgeBrush}"
                                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                 BorderThickness="1"
                                 Opacity="0"

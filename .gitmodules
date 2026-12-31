@@ -1,0 +1,5 @@
+[submodule "external/vlc"]
+	path = external/vlc
+	url = https://github.com/videolan/vlc.git
+	branch = 3.0.x
+	shallow = true

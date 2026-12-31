@@ -1,0 +1,32 @@
+# Portable .NET SDK, package cache, and CLI home
+.dotnet/
+.dotnet_home/
+.nuget/
+
+# Build outputs
+bin/
+obj/
+
+# Generated at build time from the external/vlc git submodule
+Assets/
+
+# Downloaded installer script (fetched by setup.ps1)
+tools/dotnet-install.ps1
+
+# Portable runtime user data & logs
+recent.txt
+settings.txt
+*.log
+*.bak
+
+# Stray temp artifacts
+RunXC.dll
+tools/*.mp4
+tools/*.mkv
+
+# IDE / OS
+.vs/
+*.user
+*.suo
+Thumbs.db
+.DS_Store

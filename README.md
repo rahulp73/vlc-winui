@@ -1,0 +1,45 @@
+# VLC WinUI (Portable, Zero System Installs)
+
+A native **WinUI 3 + LibVLC 3.0.24** desktop media player keeping **VLC Media Player's classic layout, menus, right-click menu, and muscle memory** — with native **Windows 11 WinUI 3 Fluent components** (Mica backdrop, translucent overlays, Segoe Fluent Icons, GPU transitions, live **Windows 11 System Accent Color** & **Light/Dark theme** tracking, hardware-accelerated Direct3D11 `SwapChainPanel`, dense/standard spacing toggle, clickable total/remaining time toggle, middle-ellipsis title bar, and single-window fullscreen).
+
+> **Unofficial project:** This repository contains **zero** VideoLAN icons or Microsoft/LibVLC binary files. External assets are linked via the shallow [`external/vlc`](https://github.com/videolan/vlc) (`3.0.x`) git submodule, and SDK/NuGet binaries are pinned in `VlcWinUI.csproj`.
+
+## Clone, Setup, Build & Run
+```powershell
+git clone --recurse-submodules --shallow-submodules <your-repo-url>
+cd vlc-winui
+.\setup.ps1   # Initializes submodule if needed, installs portable .NET 8 SDK, restores pinned NuGet packages
+.\build.ps1   # Generates Assets\ from external/vlc, builds win-x64 app, merges resources.pri
+.\run.ps1     # Launches VLC WinUI
+```
+
+## 100% Disposable / Portable Setup
+Everything lives strictly inside the repository folder:
+- `external\vlc\` — shallow git submodule of `videolan/vlc` (`3.0.x`) used to extract the official normal & Christmas Santa-hat cone icons (`DayOfYear >= 354`, matching VLC's `QT_XMAS_JOKE_DAY`)
+- `.dotnet\` — portable .NET 8.0.428 SDK (`-NoPath`, zero registry or PATH changes)
+- `.nuget\` — isolated NuGet package cache (`WindowsAppSDK 1.7.250909003`, `Microsoft.Windows.SDK.BuildTools 10.0.26100.1742`, `LibVLCSharp.WinUI 3.10.2`, `VideoLAN.LibVLC.Windows 3.0.24`)
+- `.dotnet_home\` — isolated .NET CLI home
+- `Assets\`, `bin\`, `obj\` — generated at build time (gitignored)
+
+**To remove everything completely:** close the app and delete the `vlc-winui` folder.
+
+## Shortcuts (Classic VLC)
+- `Space` — Play / Pause · `S` — Stop · `P` / `N` — Previous / Next · `E` — Next Frame · `T` — Time OSD
+- `Shift+Left` / `Shift+Right` — Seek −3s / +3s · `Left` / `Right` — Seek −10s / +10s
+- `Ctrl+Left` / `Ctrl+Right` — Seek −1m / +1m · `Ctrl+Alt+Left` / `Ctrl+Alt+Right` — Seek −5m / +5m · `Ctrl+T` — Go to Time
+- `Up` / `Down` (or mouse wheel) — Volume ±5% · `M` — Mute · `F` / double-click video — Fullscreen · `Esc` — Exit Fullscreen
+- `A` — Cycle Aspect Ratio · `C` — Cycle Crop · `Z` — Cycle Zoom
+- `V` — Cycle Subtitle Track · `B` — Cycle Audio Track
+- `G` / `H` — Subtitle Delay −50 / +50 ms · `J` / `K` — Audio Delay −50 / +50 ms
+- `[` / `]` — Speed −0.25× / +0.25× · `−` / `+` / `=` — Speed −0.10× / +0.10× / Reset `1.00×`
+- `L` / `R` — Cycle Loop / Toggle Shuffle · `Shift+S` — Snapshot
+- `Ctrl+O` / `Ctrl+Shift+O` — Open File / Multiple Files · `Ctrl+F` — Open Folder · `Ctrl+D` — Open Disc · `Ctrl+N` — Open Network Stream
+- `Ctrl+Y` — Save Playlist (`.m3u`) · `Ctrl+L` — Playlist drawer · `Ctrl+E` — 10-Band Equalizer
+- `Ctrl+Shift+S` — Track Synchronization · `Ctrl+I` — Media Info · `Ctrl+H` — Minimal Interface · `F1` — Shortcuts
+
+Right-click anywhere on the video for the full context menu (with tick-mark toggles grouped cleanly under **View ▸**). Click the total duration on the seek bar to toggle between total and remaining time; preferences are saved portably in `settings.txt`.
+
+## Credits
+- **VideoLAN / VLC** (`videolan/vlc`) — LibVLC engine and official cone artwork (sourced via submodule, not committed here).
+- **LibVLCSharp** (`LibVLCSharp.WinUI`) — .NET / WinUI 3 bindings for LibVLC.
+- **Microsoft Windows App SDK** — native WinUI 3 Fluent controls and Mica backdrop.

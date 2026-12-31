@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Application
+    x:Class="VlcWinUI.App"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Application.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
+            </ResourceDictionary.MergedDictionaries>
+
+            <!-- Automatically tracks Windows 11 Light/Dark Theme & live System Accent Color! -->
+            <ResourceDictionary.ThemeDictionaries>
+                <ResourceDictionary x:Key="Dark">
+                    <AcrylicBrush x:Key="TransportBarAcrylicBrush"
+                                  TintColor="#202020"
+                                  TintOpacity="0.78"
+                                  FallbackColor="#E8202020" />
+                    <SolidColorBrush x:Key="FullscreenControlBarBrush" Color="#D6202020" />
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="Light">
+                    <AcrylicBrush x:Key="TransportBarAcrylicBrush"
+                                  TintColor="#F3F3F3"
+                                  TintOpacity="0.78"
+                                  FallbackColor="#E8F3F3F3" />
+                    <SolidColorBrush x:Key="FullscreenControlBarBrush" Color="#DCF3F3F3" />
+                </ResourceDictionary>
+            </ResourceDictionary.ThemeDictionaries>
+        </ResourceDictionary>
+    </Application.Resources>
+</Application>

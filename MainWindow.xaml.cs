@@ -33,7 +33,19 @@ public sealed partial class MainWindow : Window
 {
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
     private const int DWMWA_TRANSITIONS_FORCEDISABLED = 3;
+    private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+    private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+    private const int DWMWA_BORDER_COLOR = 34;
+    private const int DWMWA_VISIBLE_FRAME_BORDER_THICKNESS = 37;
+    private const uint DWMWCP_DEFAULT = 0;
+    private const uint DWMWCP_DONOTROUND = 1;
+    private const uint DWMWA_COLOR_BLACK = 0x00000000;
+    private const uint DWMWA_COLOR_DEFAULT = 0xFFFFFFFF;
+    private SystemBackdrop? _windowBackdrop;
+    private int _savedFrameBorderThickness = -1;
 
     private LibVLC? _libVLC;
     private MediaPlayer? _mediaPlayer;
@@ -49,6 +61,10 @@ public sealed partial class MainWindow : Window
     private readonly DispatcherTimer _dwmTransitionRestoreTimer;
     private int _fullscreenTransitionSeq;
     private long _fsEnteredAt;
+    private int _seekWheelAccum;
+    private long _wheelEventAt;
+    private long _wheelSeekTargetMs = -1;
+    private long _wheelSeekAt;
     private bool _wasMaximized;
     private bool _wasPlaylistOpen;
     private static readonly PropertyInfo? ProtectedCursorProp =
@@ -206,6 +222,10 @@ public sealed partial class MainWindow : Window
         VideoHost.AddHandler(UIElement.RightTappedEvent, new RightTappedEventHandler(VideoHost_RightTapped), true);
         SeekSlider.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(SeekSlider_PointerPressed), true);
         SeekSlider.AddHandler(UIElement.PointerReleasedEvent, new PointerEventHandler(SeekSlider_PointerReleased), true);
+        SeekRowGrid.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler(SeekRow_PointerWheelChanged), true);
+        VolumeSlider.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler(Volume_PointerWheelChanged), true);
+        MuteBtn.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler(Volume_PointerWheelChanged), true);
+        VolumePercentText.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler(Volume_PointerWheelChanged), true);
 
         this.Activated += (_, args) =>
         {
@@ -1374,7 +1394,7 @@ public sealed partial class MainWindow : Window
     private void VolDown_Click(object sender, RoutedEventArgs e) => AdjustVolume(-5);
     private void AdjustVolume(int delta)
     {
-        double next = Math.Clamp(VolumeSlider.Value + delta, 0, 125);
+        double next = Math.Clamp(VolumeSlider.Value + delta, 0, 200);
         VolumeSlider.Value = next;
         ShowOsd($"Volume {(int)next}%");
     }
@@ -1423,6 +1443,24 @@ public sealed partial class MainWindow : Window
     {
         int value = disabled ? 1 : 0;
         DwmSetWindowAttribute(_hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, ref value, sizeof(int));
+    }
+
+    private void SetDwmFullscreenBorder(bool fullscreen)
+    {
+        if (fullscreen && _savedFrameBorderThickness < 0)
+        {
+            if (DwmGetWindowAttribute(_hwnd, DWMWA_VISIBLE_FRAME_BORDER_THICKNESS, out int cur, sizeof(int)) == 0 && cur >= 0)
+                _savedFrameBorderThickness = cur;
+        }
+
+        int border = unchecked((int)(fullscreen ? DWMWA_COLOR_BLACK : DWMWA_COLOR_DEFAULT));
+        int corner = (int)(fullscreen ? DWMWCP_DONOTROUND : DWMWCP_DEFAULT);
+        int dark = fullscreen ? 1 : (RootGrid.ActualTheme == ElementTheme.Dark ? 1 : 0);
+        int thickness = fullscreen ? 0 : (_savedFrameBorderThickness >= 0 ? _savedFrameBorderThickness : 1);
+        DwmSetWindowAttribute(_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
+        DwmSetWindowAttribute(_hwnd, DWMWA_BORDER_COLOR, ref border, sizeof(int));
+        DwmSetWindowAttribute(_hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref corner, sizeof(int));
+        DwmSetWindowAttribute(_hwnd, DWMWA_VISIBLE_FRAME_BORDER_THICKNESS, ref thickness, sizeof(int));
     }
 
     private Brush? GetThemeBrush(string key)
@@ -1498,9 +1536,16 @@ public sealed partial class MainWindow : Window
             _wasMaximized = _overlappedPresenter?.State == OverlappedPresenterState.Maximized;
             _wasPlaylistOpen = PlaylistSplitView.IsPaneOpen;
 
-            // Hide chrome & close playlist via Overlay mode so SplitView skips resizing VideoView frame-by-frame
+            // Hide chrome & expand Stage/SplitView over all rows so Light-mode Mica/titlebar can never leak 1px at top/bottom
+            _windowBackdrop ??= SystemBackdrop;
+            SystemBackdrop = null;
+            ExtendsContentIntoTitleBar = false;
             TitleBarRow.Height = new GridLength(0);
+            AppTitleBar.Visibility = Visibility.Collapsed;
             MenuBarHost.Visibility = Visibility.Collapsed;
+            Grid.SetRow(PlaylistSplitView, 0);
+            Grid.SetRowSpan(PlaylistSplitView, 3);
+            PlaylistSplitView.Background = _blackBrush;
             if (_wasPlaylistOpen)
             {
                 PlaylistSplitView.DisplayMode = SplitViewDisplayMode.Overlay;
@@ -1533,11 +1578,13 @@ public sealed partial class MainWindow : Window
                 SetCursorHidden(true);
 
             _appWindow.SetPresenter(AppWindowPresenterKind.FullScreen);
+            SetDwmFullscreenBorder(true);
 
             // Re-attach transitions & frosted Acrylic glass after presenter settles
             DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
             {
                 if (_isDisposed || seq != _fullscreenTransitionSeq || !_isFullscreen) return;
+                SetDwmFullscreenBorder(true);
                 ControlBar.Background = GetThemeBrush("FullscreenControlBarBrush");
                 ControlBar.OpacityTransition = _barOpacityTransition;
                 ControlBar.TranslationTransition = _barTranslationTransition;
@@ -1552,6 +1599,7 @@ public sealed partial class MainWindow : Window
 
             // Restore overlapped presenter + maximize state cleanly
             _appWindow.SetPresenter(AppWindowPresenterKind.Overlapped);
+            SetDwmFullscreenBorder(false);
             _overlappedPresenter = _appWindow.Presenter as OverlappedPresenter;
             ExtendsContentIntoTitleBar = true;
             SetTitleBar(AppTitleBar);
@@ -1560,10 +1608,16 @@ public sealed partial class MainWindow : Window
                 _overlappedPresenter?.Maximize();
 
             RootGrid.Background = _transparentBrush;
+            PlaylistSplitView.Background = _transparentBrush;
+            Grid.SetRow(PlaylistSplitView, 2);
+            Grid.SetRowSpan(PlaylistSplitView, 1);
+            if (_windowBackdrop != null)
+                SystemBackdrop = _windowBackdrop;
             ControlBar.Background = GetThemeBrush("TransportBarAcrylicBrush");
             ControlBar.BorderBrush = GetThemeBrush("DividerStrokeColorDefaultBrush") ?? ControlBar.BorderBrush;
 
             TitleBarRow.Height = new GridLength(_isDense ? 30 : 36);
+            AppTitleBar.Visibility = Visibility.Visible;
             MenuBarHost.Visibility = MenuMinimal.IsChecked ? Visibility.Collapsed : Visibility.Visible;
 
             Grid.SetRow(ControlBar, 1);
@@ -1574,7 +1628,7 @@ public sealed partial class MainWindow : Window
             ControlBar.Width = double.NaN;
             ControlBar.Margin = new Thickness(0);
             ControlBar.CornerRadius = new CornerRadius(0);
-            ControlBar.BorderThickness = new Thickness(0, 1, 0, 0);
+            ControlBar.BorderThickness = new Thickness(0);
 
             // Snap docked bar directly back to full visibility (zero 220ms fade-in delay on exit)
             _controlsVisibleInFs = true;
@@ -1648,6 +1702,56 @@ public sealed partial class MainWindow : Window
     {
         int delta = e.GetCurrentPoint(VideoHost).Properties.MouseWheelDelta;
         AdjustVolume(delta > 0 ? 5 : -5);
+        e.Handled = true;
+    }
+
+    private void SeekRow_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
+    {
+        if (_mediaPlayer == null || _mediaPlayer.Length <= 0) return;
+        int delta = e.GetCurrentPoint(SeekRowGrid).Properties.MouseWheelDelta;
+        if (delta == 0) return;
+        e.Handled = true;
+
+        // Reset partial accumulator if direction reversed or >400ms since last wheel event
+        long now = Environment.TickCount64;
+        if (now - _wheelEventAt > 400 || (_seekWheelAccum != 0 && Math.Sign(delta) != Math.Sign(_seekWheelAccum)))
+            _seekWheelAccum = 0;
+        _wheelEventAt = now;
+
+        _seekWheelAccum += delta;
+        int notches = _seekWheelAccum / 120;
+        if (notches == 0) return;
+        _seekWheelAccum -= notches * 120;
+
+        bool ctrl = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+        bool shift = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+        long step = ctrl ? 30_000 : (shift ? 2_000 : 5_000);
+
+        long baseMs = (now - _wheelSeekAt < 450 && _wheelSeekTargetMs >= 0)
+            ? _wheelSeekTargetMs
+            : _mediaPlayer.Time;
+        long next = Math.Clamp(baseMs + notches * step, 0, _mediaPlayer.Length);
+        _wheelSeekTargetMs = next;
+        _wheelSeekAt = now;
+
+        _mediaPlayer.Time = next;
+        ElapsedText.Text = FormatTime(next);
+        if (_showRemainingTime)
+            UpdateDurationText(next, _mediaPlayer.Length);
+        _updatingSeekFromVlc = true;
+        SeekSlider.Value = Math.Clamp((double)next / _mediaPlayer.Length * 1000.0, 0, 1000);
+        _updatingSeekFromVlc = false;
+        ShowOsd($"{FormatTime(next)} / {FormatTime(_mediaPlayer.Length)}");
+
+        if (_isFullscreen) { _fsHideTimer.Stop(); _fsHideTimer.Start(); }
+    }
+
+    private void Volume_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
+    {
+        int delta = e.GetCurrentPoint(sender as UIElement).Properties.MouseWheelDelta;
+        if (delta == 0) return;
+        AdjustVolume(delta > 0 ? 5 : -5);
+        if (_isFullscreen) { _fsHideTimer.Stop(); _fsHideTimer.Start(); }
         e.Handled = true;
     }
 
@@ -1808,7 +1912,7 @@ public sealed partial class MainWindow : Window
         SpeedBtn.MinWidth = dense ? 44 : 54;
         SpeedBtn.Height = dense ? 26 : double.NaN;
         VolumeSlider.Width = dense ? 88 : 112;
-        VolumePercentText.Width = dense ? 30 : 34;
+        VolumePercentText.Width = dense ? 34 : 38;
         VolumePercentText.FontSize = dense ? 11 : 12;
 
         // Playlist pane

@@ -53,8 +53,7 @@
         <!-- ==================== 2. FULL VLC MENUBAR (Native WinUI MenuBar) ==================== -->
         <Border x:Name="MenuBarHost"
                 Grid.Row="1"
-                BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
-                BorderThickness="0,0,0,1"
+                BorderThickness="0"
                 Background="Transparent">
             <MenuBar x:Name="MainMenuBar" Padding="4,0">
                 <!-- Media -->
@@ -418,7 +417,7 @@
             </SplitView.Pane>
 
             <SplitView.Content>
-                <Grid x:Name="StageContainer" Background="#000000">
+                <Grid x:Name="StageContainer" Background="#000000" UseLayoutRounding="True">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="*" />
                         <RowDefinition x:Name="DockedBarRow" Height="Auto" />
@@ -428,11 +427,14 @@
                     <Grid x:Name="VideoHost"
                           Grid.Row="0"
                           Background="#000000"
+                          UseLayoutRounding="True"
                           DoubleTapped="VideoHost_DoubleTapped"
                           PointerWheelChanged="VideoHost_PointerWheelChanged"
                           PointerPressed="VideoHost_PointerPressed">
 
                         <vlc:VideoView x:Name="VideoView"
+                                       Background="#000000"
+                                       UseLayoutRounding="True"
                                        Initialized="VideoView_Initialized"
                                        HorizontalAlignment="Stretch"
                                        VerticalAlignment="Stretch" />
@@ -483,8 +485,7 @@
                     <Border x:Name="ControlBar"
                             Grid.Row="1"
                             Background="{ThemeResource TransportBarAcrylicBrush}"
-                            BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
-                            BorderThickness="0,1,0,0"
+                            BorderThickness="0"
                             Padding="16,8,16,10"
                             Opacity="1">
                         <Border.OpacityTransition>
@@ -669,7 +670,7 @@
 
                                     <Slider x:Name="VolumeSlider"
                                             Width="112"
-                                            Minimum="0" Maximum="125"
+                                            Minimum="0" Maximum="200"
                                             Value="100"
                                             VerticalAlignment="Center"
                                             ValueChanged="VolumeSlider_ValueChanged" />
@@ -677,7 +678,7 @@
                                     <TextBlock x:Name="VolumePercentText"
                                                Text="100%"
                                                FontSize="12"
-                                               Width="34"
+                                               Width="38"
                                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                                VerticalAlignment="Center" />
                                 </StackPanel>

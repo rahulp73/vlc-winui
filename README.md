@@ -28,7 +28,8 @@ Everything lives strictly inside the repository folder:
 - `Space` — Play / Pause · `S` — Stop · `P` / `N` — Previous / Next · `E` — Next Frame · `T` — Time OSD
 - `Shift+Left` / `Shift+Right` — Seek −3s / +3s · `Left` / `Right` — Seek −10s / +10s
 - `Ctrl+Left` / `Ctrl+Right` — Seek −1m / +1m · `Ctrl+Alt+Left` / `Ctrl+Alt+Right` — Seek −5m / +5m · `Ctrl+T` — Go to Time
-- `Up` / `Down` (or mouse wheel) — Volume ±5% · `M` — Mute · `F` / double-click video — Fullscreen · `Esc` — Exit Fullscreen
+- `Up` / `Down` (or wheel on video/volume) — Volume ±5% (up to `200%`) · `M` — Mute · `F` / double-click video — Fullscreen · `Esc` — Exit Fullscreen
+- Mouse wheel on seek bar — Seek ±5s (`Shift` = ±2s, `Ctrl` = ±30s)
 - `A` — Cycle Aspect Ratio · `C` — Cycle Crop · `Z` — Cycle Zoom
 - `V` — Cycle Subtitle Track · `B` — Cycle Audio Track
 - `G` / `H` — Subtitle Delay −50 / +50 ms · `J` / `K` — Audio Delay −50 / +50 ms

@@ -12,6 +12,8 @@
             <!-- Automatically tracks Windows 11 Light/Dark Theme & live System Accent Color! -->
             <ResourceDictionary.ThemeDictionaries>
                 <ResourceDictionary x:Key="Dark">
+                    <SolidColorBrush x:Key="WindowCaptionBackground" Color="Transparent" />
+                    <SolidColorBrush x:Key="WindowCaptionBackgroundDisabled" Color="Transparent" />
                     <AcrylicBrush x:Key="TransportBarAcrylicBrush"
                                   TintColor="#202020"
                                   TintOpacity="0.78"
@@ -24,6 +26,8 @@
                     <SolidColorBrush x:Key="OsdBadgeBrush" Color="#D6202020" />
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="Light">
+                    <SolidColorBrush x:Key="WindowCaptionBackground" Color="Transparent" />
+                    <SolidColorBrush x:Key="WindowCaptionBackgroundDisabled" Color="Transparent" />
                     <AcrylicBrush x:Key="TransportBarAcrylicBrush"
                                   TintColor="#F3F3F3"
                                   TintOpacity="0.78"

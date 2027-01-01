@@ -26,7 +26,7 @@ Everything lives strictly inside the repository folder:
 
 ## Shortcuts (Classic VLC)
 - `Space` — Play / Pause · `S` — Stop · `P` / `N` — Previous / Next · `E` — Next Frame · `T` — Time OSD
-- `Shift+Left` / `Shift+Right` — Seek −3s / +3s · `Left` / `Right` — Seek −10s / +10s
+- `Shift+Left` / `Shift+Right` — Seek −5s / +5s · `Left` / `Right` — Seek −10s / +10s
 - `Ctrl+Left` / `Ctrl+Right` — Seek −1m / +1m · `Ctrl+Alt+Left` / `Ctrl+Alt+Right` — Seek −5m / +5m · `Ctrl+T` — Go to Time
 - `Up` / `Down` (or wheel on video/volume) — Volume ±5% (up to `200%`) · `M` — Mute · `F` / double-click video — Fullscreen · `Esc` — Exit Fullscreen
 - Mouse wheel on seek bar — Seek ±5s (`Shift` = ±2s, `Ctrl` = ±30s)
@@ -40,6 +40,11 @@ Everything lives strictly inside the repository folder:
 - `Ctrl+Shift+S` — Track Synchronization · `Ctrl+I` — Media Info · `Ctrl+H` — Minimal Interface · `F1` — Shortcuts
 
 Right-click anywhere on the video for the full context menu (with tick-mark toggles grouped cleanly under **View ▸**). Click the total duration on the seek bar to toggle between total and remaining time; preferences are saved portably in `settings.txt`.
+
+## Roadmap / Known Limitations
+- **LibVLC 4.0 migration (when stable):** Staying on stable `LibVLC 3.0.24` until VideoLAN ships an official `4.0` release. Upgrading to `4.0` will unlock native **`Record`**, improved **Program / subtitle / track** APIs, modern GPU rendering callbacks, and better seeking.
+- **Disabled placeholders on LibVLC 3.0.24:** `Playback → Program`, `Playback → Record`, `Video → Set as Wallpaper`, `Media → Open Capture Device...` / `Convert / Save...` / `Stream...`, `Tools → VLM Configuration` / `Program Guide` / `Plugins and extensions` / `Customize Interface...`, and `View → Add Interface` *(OpenGL visualizers `projectM`/`3D spectrum` excluded from `Audio → Visualizations`)*.
+- **Known issues / deferred:** Seeking has slight delay/latency on LibVLC 3.0.24; `Tools → Preferences` currently opens Subtitles / OSD Preferences (full multi-tab preferences deferred); **`VLsub`** dialog is built against OpenSubtitles.com REST API v1 (requires user's free API key + login in `Show config` — live test confirmed legacy `api.opensubtitles.org/xml-rpc` allows anonymous search but returns a VIP-only stub `.srt` on download).
 
 ## Credits
 - **VideoLAN / VLC** (`videolan/vlc`) — LibVLC engine and official cone artwork (sourced via submodule, not committed here).

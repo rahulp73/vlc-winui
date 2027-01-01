@@ -23,6 +23,11 @@
                                   TintOpacity="0.52"
                                   TintLuminosityOpacity="0.68"
                                   FallbackColor="#CC202020" />
+                    <AcrylicBrush x:Key="PlaylistFloatingCardBrush"
+                                  TintColor="#2C2C2C"
+                                  TintOpacity="0.84"
+                                  TintLuminosityOpacity="0.90"
+                                  FallbackColor="#F02C2C2C" />
                     <SolidColorBrush x:Key="OsdBadgeBrush" Color="#D6202020" />
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="Light">
@@ -37,6 +42,11 @@
                                   TintOpacity="0.52"
                                   TintLuminosityOpacity="0.76"
                                   FallbackColor="#CCF3F3F3" />
+                    <AcrylicBrush x:Key="PlaylistFloatingCardBrush"
+                                  TintColor="#FAFAFA"
+                                  TintOpacity="0.86"
+                                  TintLuminosityOpacity="0.92"
+                                  FallbackColor="#F2FAFAFA" />
                     <SolidColorBrush x:Key="OsdBadgeBrush" Color="#DCF3F3F3" />
                 </ResourceDictionary>
             </ResourceDictionary.ThemeDictionaries>

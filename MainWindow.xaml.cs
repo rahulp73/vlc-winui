@@ -58,6 +58,8 @@ public sealed partial class MainWindow : Window
     private readonly SolidColorBrush _transparentBrush = new(Colors.Transparent);
     private readonly ScalarTransition _barOpacityTransition = new() { Duration = TimeSpan.FromMilliseconds(160) };
     private readonly Vector3Transition _barTranslationTransition = new() { Duration = TimeSpan.FromMilliseconds(160) };
+    private readonly ScalarTransition _plOpacityTransition = new() { Duration = TimeSpan.FromMilliseconds(200) };
+    private readonly Vector3Transition _plTranslationTransition = new() { Duration = TimeSpan.FromMilliseconds(240) };
     private readonly DispatcherTimer _dwmTransitionRestoreTimer;
     private int _fullscreenTransitionSeq;
     private long _fsEnteredAt;
@@ -67,6 +69,7 @@ public sealed partial class MainWindow : Window
     private long _wheelSeekAt;
     private bool _wasMaximized;
     private bool _wasPlaylistOpen;
+    private bool _isPlaylistOpen;
     private static readonly PropertyInfo? ProtectedCursorProp =
         typeof(UIElement).GetProperty("ProtectedCursor", BindingFlags.Instance | BindingFlags.NonPublic);
     private InputCursor? _blankCursor;
@@ -75,6 +78,14 @@ public sealed partial class MainWindow : Window
     private readonly ObservableCollection<PlaylistItem> _allItems = new();
     private readonly ObservableCollection<PlaylistItem> _visibleItems = new();
     private readonly List<string> _recentMedia = new();
+    private readonly List<string> _loadedExternalSubUris = new();
+    private readonly SubtitleSettings _subSettings = new();
+    private readonly OpenSubtitlesSettings _osSettings = new();
+    private readonly OpenSubtitlesClient _osClient = new();
+    private bool _osRememberPassword;
+    private string[]? _swapChainOptions;
+    private bool _eqInitialized;
+    private bool _reloadingEngine;
     private string RecentFilePath => Path.Combine(AppContext.BaseDirectory, "recent.txt");
     private string SettingsFilePath => Path.Combine(AppContext.BaseDirectory, "settings.txt");
     private bool _isDense;
@@ -103,38 +114,57 @@ public sealed partial class MainWindow : Window
     // Classic VLC video state trackers (for cycling shortcuts & checkmarks)
     private int _aspectIdx;
     private int _cropIdx;
-    private int _zoomIdx;
+    private bool _alwaysFitWindow = true;
+    private int _zoomIdx = 2; // 1:1 Original
+    private int _deinterlaceState = -1; // -1=Automatic, 0=Off, 1=On
+    private string _deinterlaceMode = "auto";
     private string _currentDeinterlace = "";
-    private AudioOutputChannel _currentStereo = AudioOutputChannel.Stereo;
+    private bool _isAlwaysOnTop;
+    private bool _isMinimal;
+    private bool _showAdvancedControls;
+    private bool _showStatusBar;
+    private bool _quitAtEnd;
+    private AudioOutputChannel _currentStereo = AudioOutputChannel.Error;
+    private string _selectedAudioDeviceId = "";
+    private string _activeVisualization = "";
     private long _audioDelayUs;
     private long _subDelayUs;
 
     // A-B Loop
     private long _abStartMs = -1;
     private long _abEndMs = -1;
+    private string _abLoopLabel = "A→B Loop: Set Point A";
+
+    // Custom Bookmarks & Renderer Discovery
+    private readonly Dictionary<string, List<long>> _bookmarks = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<RendererDiscoverer> _rendererDiscoverers = new();
+    private readonly List<RendererItem> _renderers = new();
+    private RendererItem? _activeRenderer;
 
     private static readonly (string Label, string Value)[] AspectOptions =
     {
-        ("Default", ""), ("16:9", "16:9"), ("16:10", "16:10"), ("4:3", "4:3"),
-        ("5:4", "5:4"), ("1:1", "1:1"), ("2.21:1", "221:100"), ("2.35:1", "235:100"), ("2.39:1", "239:100")
+        ("Default", ""), ("16:9", "16:9"), ("4:3", "4:3"), ("1:1", "1:1"),
+        ("16:10", "16:10"), ("2.21:1", "221:100"), ("2.35:1", "235:100"), ("2.39:1", "239:100"), ("5:4", "5:4")
     };
 
     private static readonly (string Label, string Value)[] CropOptions =
     {
-        ("Default", ""), ("16:9", "16:9"), ("16:10", "16:10"), ("4:3", "4:3"),
-        ("5:4", "5:4"), ("1:1", "1:1"), ("2.21:1", "221:100"), ("2.35:1", "235:100"), ("2.39:1", "239:100")
+        ("Default", ""), ("16:10", "16:10"), ("16:9", "16:9"), ("4:3", "4:3"), ("1.85:1", "185:100"),
+        ("2.21:1", "221:100"), ("2.35:1", "235:100"), ("2.39:1", "239:100"), ("5:3", "5:3"),
+        ("5:4", "5:4"), ("1:1", "1:1")
     };
 
     private static readonly (string Label, float Scale, string Tag)[] ZoomOptions =
     {
-        ("Fit Window", 0f, "0"), ("1:4 Quarter", 0.25f, "0.25"), ("1:2 Half", 0.5f, "0.5"),
+        ("1:4 Quarter", 0.25f, "0.25"), ("1:2 Half", 0.5f, "0.5"),
         ("1:1 Original", 1.0f, "1.0"), ("2:1 Double", 2.0f, "2.0")
     };
 
     private static readonly (string Label, string Mode)[] DeinterlaceOptions =
     {
-        ("Off", ""), ("Blend", "blend"), ("Bob", "bob"), ("Discard", "discard"),
-        ("Linear", "linear"), ("Mean", "mean"), ("X", "x"), ("Yadif", "yadif"), ("Yadif (2x)", "yadif2x")
+        ("Off", ""), ("Discard", "discard"), ("Blend", "blend"), ("Mean", "mean"),
+        ("Bob", "bob"), ("Linear", "linear"), ("X", "x"), ("Yadif", "yadif"),
+        ("Yadif (2x)", "yadif2x"), ("Phosphor", "phosphor"), ("Film NTSC (IVTC)", "ivtc")
     };
 
     private readonly Slider[] _eqBandSliders = new Slider[10];
@@ -182,6 +212,9 @@ public sealed partial class MainWindow : Window
         _appWindow.Title = "VLC media player";
 
         PlaylistView.ItemsSource = _visibleItems;
+        var playlistShadow = new ThemeShadow();
+        playlistShadow.Receivers.Add(VideoHost);
+        PlaylistPaneBorder.Shadow = playlistShadow;
         LoadRecentMedia();
         LoadSettings();
         BuildEqualizerUi();
@@ -235,18 +268,25 @@ public sealed partial class MainWindow : Window
         this.Closed += MainWindow_Closed;
     }
 
+    private static readonly List<string> _sessionLogs = new();
     private static void Log(string msg)
     {
+        string line = $"[{DateTime.Now:HH:mm:ss.fff}] {msg}";
+        lock (_sessionLogs)
+        {
+            _sessionLogs.Add(line);
+            if (_sessionLogs.Count > 500) _sessionLogs.RemoveAt(0);
+        }
         try
         {
             File.AppendAllText(
                 Path.Combine(AppContext.BaseDirectory, "vlc_debug.log"),
-                $"[{DateTime.Now:HH:mm:ss.fff}] {msg}\r\n");
+                line + "\r\n");
         }
         catch { }
     }
 
-    // ==================== LIBVLC INITIALIZATION ====================
+    // ==================== LIBVLC INITIALIZATION & HOT RELOAD ====================
     private void VideoView_Initialized(object sender, InitializedEventArgs e)
     {
         if (_libVLC != null) return;
@@ -258,31 +298,8 @@ public sealed partial class MainWindow : Window
             else
                 Core.Initialize();
 
-            var opts = new List<string>();
-            if (e.SwapChainOptions != null) opts.AddRange(e.SwapChainOptions);
-            opts.Add("--no-osd");
-            _libVLC = new LibVLC(opts.ToArray());
-
-            _mediaPlayer = new MediaPlayer(_libVLC) { Volume = 100 };
-            VideoView.MediaPlayer = _mediaPlayer;
-
-            _equalizer = new Equalizer();
-            for (uint i = 0; i < _equalizer.PresetCount; i++)
-                EqPresetCombo.Items.Add(_equalizer.PresetName(i));
-            if (EqPresetCombo.Items.Count > 0)
-                EqPresetCombo.SelectedIndex = 0;
-
-            _mediaPlayer.Playing += (_, _) => DispatcherQueue.TryEnqueue(OnPlaying);
-            _mediaPlayer.Paused += (_, _) => DispatcherQueue.TryEnqueue(OnPaused);
-            _mediaPlayer.Stopped += (_, _) => DispatcherQueue.TryEnqueue(OnStopped);
-            _mediaPlayer.EndReached += (_, _) => DispatcherQueue.TryEnqueue(OnEndReached);
-            _mediaPlayer.LengthChanged += (_, args) => DispatcherQueue.TryEnqueue(() => OnLengthChanged(args.Length));
-            _mediaPlayer.TimeChanged += (_, args) => DispatcherQueue.TryEnqueue(() => OnTimeChanged(args.Time));
-            _mediaPlayer.ESAdded += (_, _) => DispatcherQueue.TryEnqueue(RefreshAllDynamicMenus);
-            _mediaPlayer.ESDeleted += (_, _) => DispatcherQueue.TryEnqueue(RefreshAllDynamicMenus);
-            _mediaPlayer.ChapterChanged += (_, _) => DispatcherQueue.TryEnqueue(RefreshTitleChapterMenus);
-            _mediaPlayer.TitleChanged += (_, _) => DispatcherQueue.TryEnqueue(RefreshTitleChapterMenus);
-            _mediaPlayer.EncounteredError += (_, _) => DispatcherQueue.TryEnqueue(() => ShowOsd("Playback error"));
+            _swapChainOptions = e.SwapChainOptions != null ? e.SwapChainOptions.ToArray() : Array.Empty<string>();
+            CreateLibVlcEngine();
 
             RefreshAudioDeviceMenu();
 
@@ -297,6 +314,413 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void CreateLibVlcEngine()
+    {
+        var opts = new List<string>();
+        if (_swapChainOptions != null) opts.AddRange(_swapChainOptions);
+        opts.Add("--no-osd");
+        opts.Add($"--deinterlace={_deinterlaceState}");
+        if (_deinterlaceMode != "auto")
+            opts.Add($"--deinterlace-mode={_deinterlaceMode}");
+        opts.AddRange(_subSettings.ToLibVlcOptions());
+        if (!string.IsNullOrEmpty(_activeVisualization))
+        {
+            opts.Add("--no-video");
+            if (_activeVisualization == "goom")
+            {
+                opts.Add("--audio-visual=goom");
+            }
+            else
+            {
+                opts.Add("--audio-visual=visual");
+                opts.Add($"--effect-list={_activeVisualization}");
+            }
+        }
+        _libVLC = new LibVLC(opts.ToArray());
+
+        _mediaPlayer = new MediaPlayer(_libVLC) { Volume = (int)Math.Round(VolumeSlider.Value) };
+        if (!string.IsNullOrEmpty(_selectedAudioDeviceId))
+            _mediaPlayer.SetOutputDevice(_selectedAudioDeviceId);
+        VideoView.MediaPlayer = _mediaPlayer;
+
+        if (!_eqInitialized)
+        {
+            _equalizer = new Equalizer();
+            for (uint i = 0; i < _equalizer.PresetCount; i++)
+                EqPresetCombo.Items.Add(_equalizer.PresetName(i));
+            if (EqPresetCombo.Items.Count > 0)
+                EqPresetCombo.SelectedIndex = 0;
+            _eqInitialized = true;
+        }
+        else if (EqEnableSwitch.IsOn && _equalizer != null)
+        {
+            _mediaPlayer.SetEqualizer(_equalizer);
+        }
+
+        var mp = _mediaPlayer;
+        mp.Playing += (_, _) => DispatcherQueue.TryEnqueue(() => { if (mp == _mediaPlayer) OnPlaying(); });
+        mp.Paused += (_, _) => DispatcherQueue.TryEnqueue(() => { if (mp == _mediaPlayer) OnPaused(); });
+        mp.Stopped += (_, _) => DispatcherQueue.TryEnqueue(() => { if (mp == _mediaPlayer) OnStopped(); });
+        mp.EndReached += (_, _) => DispatcherQueue.TryEnqueue(() => { if (mp == _mediaPlayer) OnEndReached(); });
+        mp.LengthChanged += (_, args) => DispatcherQueue.TryEnqueue(() => { if (mp == _mediaPlayer) OnLengthChanged(args.Length); });
+        mp.TimeChanged += (_, args) => DispatcherQueue.TryEnqueue(() => { if (mp == _mediaPlayer) OnTimeChanged(args.Time); });
+        mp.ESAdded += (_, _) => DispatcherQueue.TryEnqueue(() => { if (mp == _mediaPlayer) RefreshAllDynamicMenus(); });
+        mp.ESDeleted += (_, _) => DispatcherQueue.TryEnqueue(() => { if (mp == _mediaPlayer) RefreshAllDynamicMenus(); });
+        mp.ChapterChanged += (_, _) => DispatcherQueue.TryEnqueue(() => { if (mp == _mediaPlayer) RefreshTitleChapterMenus(); });
+        mp.TitleChanged += (_, _) => DispatcherQueue.TryEnqueue(() => { if (mp == _mediaPlayer) RefreshTitleChapterMenus(); });
+        mp.AudioDevice += (_, args) => DispatcherQueue.TryEnqueue(() =>
+        {
+            if (mp != _mediaPlayer || args.AudioDevice == null) return;
+            _selectedAudioDeviceId = args.AudioDevice;
+            RefreshAudioDeviceMenu();
+        });
+        mp.EncounteredError += (_, _) => DispatcherQueue.TryEnqueue(() => { if (mp == _mediaPlayer) ShowOsd("Playback error"); });
+
+        StartRendererDiscovery();
+        UpdatePlaybackMenuStates();
+    }
+
+    private void StartRendererDiscovery()
+    {
+        StopRendererDiscovery();
+        if (_libVLC == null) return;
+        try
+        {
+            foreach (var desc in _libVLC.RendererList)
+            {
+                var discoverer = new RendererDiscoverer(_libVLC, desc.Name);
+                discoverer.ItemAdded += (_, e) => DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (!_renderers.Any(r => r.Name == e.RendererItem.Name))
+                    {
+                        _renderers.Add(e.RendererItem);
+                        RefreshRendererMenu();
+                    }
+                });
+                discoverer.ItemDeleted += (_, e) => DispatcherQueue.TryEnqueue(() =>
+                {
+                    _renderers.RemoveAll(r => r.Name == e.RendererItem.Name);
+                    if (_activeRenderer?.Name == e.RendererItem.Name) _activeRenderer = null;
+                    RefreshRendererMenu();
+                });
+                if (discoverer.Start())
+                    _rendererDiscoverers.Add(discoverer);
+                else
+                    discoverer.Dispose();
+            }
+        }
+        catch { }
+        RefreshRendererMenu();
+    }
+
+    private void StopRendererDiscovery()
+    {
+        foreach (var d in _rendererDiscoverers)
+        {
+            try { d.Stop(); d.Dispose(); } catch { }
+        }
+        _rendererDiscoverers.Clear();
+        _renderers.Clear();
+        _activeRenderer = null;
+    }
+
+    private void RefreshRendererMenu()
+    {
+        RendererMenu.Items.Clear();
+        var local = new ToggleMenuFlyoutItem { Text = "<Local>", IsChecked = _activeRenderer == null };
+        local.Click += RendererLocal_Click;
+        RendererMenu.Items.Add(local);
+        RendererMenu.Items.Add(new MenuFlyoutSeparator());
+
+        if (_renderers.Count == 0)
+        {
+            RendererMenu.Items.Add(new MenuFlyoutItem { Text = "Scanning...", IsEnabled = false });
+            return;
+        }
+
+        foreach (var r in _renderers)
+        {
+            var item = r;
+            var mi = new ToggleMenuFlyoutItem { Text = r.Name, IsChecked = _activeRenderer?.Name == r.Name };
+            mi.Click += (_, _) =>
+            {
+                _activeRenderer = item;
+                _mediaPlayer?.SetRenderer(item);
+                ShowOsd($"Renderer: {item.Name}");
+                RefreshRendererMenu();
+            };
+            RendererMenu.Items.Add(mi);
+        }
+    }
+
+    private void RendererLocal_Click(object sender, RoutedEventArgs e)
+    {
+        _activeRenderer = null;
+        _mediaPlayer?.SetRenderer(null);
+        ShowOsd("Renderer: <Local>");
+        RefreshRendererMenu();
+    }
+
+    private void UpdatePlaybackMenuStates()
+    {
+        bool hasMedia = _mediaPlayer?.Media != null && _currentItem != null;
+        bool hasSeek = hasMedia && (_mediaPlayer?.Length ?? 0) > 0;
+        bool hasPlaylist = _allItems.Count > 0;
+
+        MenuJumpForward.IsEnabled = hasSeek;
+        MenuJumpBackward.IsEnabled = hasSeek;
+        MenuStop.IsEnabled = hasMedia;
+        MenuPrev.IsEnabled = hasPlaylist;
+        MenuNext.IsEnabled = hasPlaylist;
+        bool hasVideo = hasMedia && (_mediaPlayer?.VideoTrackCount ?? 0) > 0 && string.IsNullOrEmpty(_activeVisualization);
+        VideoTrackMenu.IsEnabled = hasVideo;
+        MenuAlwaysFit.IsEnabled = hasVideo;
+        AlwaysFitTickIcon.Opacity = _alwaysFitWindow ? 1 : 0;
+        ZoomMenu.IsEnabled = hasVideo;
+        AspectMenu.IsEnabled = hasVideo;
+        CropMenu.IsEnabled = hasVideo;
+        DeinterlaceMenu.IsEnabled = hasVideo;
+        DeinterlaceModeMenu.IsEnabled = hasVideo;
+        MenuTakeSnapshot.IsEnabled = hasVideo;
+
+        BookmarksMenu.IsEnabled = hasMedia;
+        AudioTrackMenu.IsEnabled = hasMedia && (_mediaPlayer?.AudioTrackDescription?.Length ?? 0) > 0;
+        SubTrackMenu.IsEnabled = hasMedia && (_mediaPlayer?.SpuDescription?.Length ?? 0) > 0;
+        RefreshStereoModeMenu();
+        RefreshBookmarksMenu();
+    }
+
+    private void AddBookmark_Click(object sender, RoutedEventArgs e)
+    {
+        if (_currentItem == null || _mediaPlayer == null || _mediaPlayer.Length <= 0) return;
+        if (!_bookmarks.TryGetValue(_currentItem.Source, out var list))
+        {
+            list = new List<long>();
+            _bookmarks[_currentItem.Source] = list;
+        }
+        long ms = _mediaPlayer.Time;
+        if (!list.Any(t => Math.Abs(t - ms) < 500))
+        {
+            list.Add(ms);
+            list.Sort();
+        }
+        RefreshBookmarksMenu();
+        ShowOsd($"Bookmark added: {FormatTime(ms)}");
+    }
+
+    private async void ManageBookmarks_Click(object sender, RoutedEventArgs e)
+    {
+        if (_currentItem == null) return;
+        string source = _currentItem.Source;
+        if (!_bookmarks.TryGetValue(source, out var list))
+        {
+            list = new List<long>();
+            _bookmarks[source] = list;
+        }
+
+        var items = new ObservableCollection<string>(list.Select(FormatTime));
+        var lv = new ListView
+        {
+            ItemsSource = items,
+            Height = 200,
+            SelectionMode = ListViewSelectionMode.Single
+        };
+
+        void SyncList()
+        {
+            items.Clear();
+            foreach (long t in list) items.Add(FormatTime(t));
+            RefreshBookmarksMenu();
+        }
+
+        var createBtn = new Button { Content = "Create", IsEnabled = _mediaPlayer != null && _mediaPlayer.Length > 0 };
+        createBtn.Click += (_, _) =>
+        {
+            if (_mediaPlayer == null || _mediaPlayer.Length <= 0) return;
+            long ms = _mediaPlayer.Time;
+            if (!list.Any(t => Math.Abs(t - ms) < 500))
+            {
+                list.Add(ms);
+                list.Sort();
+                SyncList();
+            }
+        };
+
+        var jumpBtn = new Button { Content = "Jump" };
+        jumpBtn.Click += (_, _) =>
+        {
+            int idx = lv.SelectedIndex;
+            if (idx >= 0 && idx < list.Count && _mediaPlayer != null && _mediaPlayer.Length > 0)
+            {
+                _mediaPlayer.Time = Math.Clamp(list[idx], 0, _mediaPlayer.Length);
+                ShowOsd($"Bookmark: {FormatTime(list[idx])}");
+            }
+        };
+
+        var delBtn = new Button { Content = "Delete" };
+        delBtn.Click += (_, _) =>
+        {
+            int idx = lv.SelectedIndex;
+            if (idx >= 0 && idx < list.Count)
+            {
+                list.RemoveAt(idx);
+                SyncList();
+            }
+        };
+
+        var clearBtn = new Button { Content = "Clear" };
+        clearBtn.Click += (_, _) =>
+        {
+            list.Clear();
+            SyncList();
+        };
+
+        lv.DoubleTapped += (_, _) =>
+        {
+            int idx = lv.SelectedIndex;
+            if (idx >= 0 && idx < list.Count && _mediaPlayer != null && _mediaPlayer.Length > 0)
+            {
+                _mediaPlayer.Time = Math.Clamp(list[idx], 0, _mediaPlayer.Length);
+                ShowOsd($"Bookmark: {FormatTime(list[idx])}");
+            }
+        };
+
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        buttons.Children.Add(createBtn);
+        buttons.Children.Add(jumpBtn);
+        buttons.Children.Add(delBtn);
+        buttons.Children.Add(clearBtn);
+
+        var panel = new StackPanel { Spacing = 10, MinWidth = 340 };
+        panel.Children.Add(lv);
+        panel.Children.Add(buttons);
+
+        await ShowDialogAsync("Edit Bookmarks", panel, null, "Close");
+        if (list.Count == 0) _bookmarks.Remove(source);
+    }
+
+    private void RefreshBookmarksMenu()
+    {
+        BookmarksMenu.Items.Clear();
+        if (_currentItem != null && _bookmarks.TryGetValue(_currentItem.Source, out var list) && list.Count > 0)
+        {
+            foreach (long ms in list)
+            {
+                long target = ms;
+                var mi = new MenuFlyoutItem { Text = FormatTime(ms) };
+                mi.Click += (_, _) =>
+                {
+                    if (_mediaPlayer != null && _mediaPlayer.Length > 0)
+                    {
+                        _mediaPlayer.Time = Math.Clamp(target, 0, _mediaPlayer.Length);
+                        ShowOsd($"Bookmark: {FormatTime(target)}");
+                    }
+                };
+                BookmarksMenu.Items.Add(mi);
+            }
+            BookmarksMenu.Items.Add(new MenuFlyoutSeparator());
+        }
+
+        var manageItem = new MenuFlyoutItem { Text = "Manage" };
+        manageItem.KeyboardAccelerators.Add(new KeyboardAccelerator { Key = VirtualKey.B, Modifiers = VirtualKeyModifiers.Control });
+        manageItem.Click += ManageBookmarks_Click;
+        BookmarksMenu.Items.Add(manageItem);
+    }
+
+    private void ReloadLibVlcWithSubtitleSettings(string? osdMessage = null)
+    {
+        if (_swapChainOptions == null || _reloadingEngine) return;
+        _reloadingEngine = true;
+        try
+        {
+            PlaylistItem? savedItem = _currentItem;
+            long savedTime = _mediaPlayer?.Time ?? 0;
+            bool wasPlaying = _mediaPlayer?.IsPlaying == true;
+            bool hadMedia = _mediaPlayer?.Media != null && savedItem != null;
+            bool wasMuted = _mediaPlayer?.Mute == true;
+            int savedVol = _mediaPlayer?.Volume ?? (int)Math.Round(VolumeSlider.Value);
+            long savedAudioDelay = _audioDelayUs;
+            long savedSubDelay = _subDelayUs;
+            int savedAudioTrack = _mediaPlayer?.AudioTrack ?? -1;
+            int savedSubTrack = _mediaPlayer?.Spu ?? -1;
+            var savedExtSubs = _loadedExternalSubUris.ToList();
+
+            var oldMp = _mediaPlayer;
+            var oldLib = _libVLC;
+            _mediaPlayer = null;
+            _libVLC = null;
+            StopRendererDiscovery();
+            oldMp?.Stop();
+            VideoView.MediaPlayer = null;
+            oldMp?.Dispose();
+            oldLib?.Dispose();
+
+            CreateLibVlcEngine();
+            if (_mediaPlayer == null || _libVLC == null) return;
+
+            _mediaPlayer.Volume = savedVol;
+            _mediaPlayer.Mute = wasMuted;
+            _mediaPlayer.SetRate(_currentRate);
+            if (_currentStereo != AudioOutputChannel.Error)
+                _mediaPlayer.SetChannel(_currentStereo);
+            string aspectVal = AspectOptions[_aspectIdx].Value;
+            if (!string.IsNullOrEmpty(aspectVal)) _mediaPlayer.AspectRatio = aspectVal;
+            string cropVal = CropOptions[_cropIdx].Value;
+            if (!string.IsNullOrEmpty(cropVal)) _mediaPlayer.CropGeometry = cropVal;
+            _mediaPlayer.Scale = _alwaysFitWindow ? 0f : ZoomOptions[_zoomIdx].Scale;
+            if (!string.IsNullOrEmpty(_currentDeinterlace)) _mediaPlayer.SetDeinterlace(_currentDeinterlace);
+            RefreshAudioDeviceMenu();
+
+            if (hadMedia && savedItem != null)
+            {
+                _loadedExternalSubUris.Clear();
+                _loadedExternalSubUris.AddRange(savedExtSubs);
+
+                using var media = savedItem.IsNetworkUri
+                    ? new Media(_libVLC, new Uri(savedItem.Source))
+                    : new Media(_libVLC, savedItem.Source, FromType.FromPath);
+                _mediaPlayer.Play(media);
+                _mediaPlayer.SetRate(_currentRate);
+                _audioDelayUs = savedAudioDelay;
+                _subDelayUs = savedSubDelay;
+
+                var mp = _mediaPlayer;
+                _ = Task.Run(async () =>
+                {
+                    // Wait briefly for demuxer startup before restoring position, tracks, delays & external subs
+                    for (int i = 0; i < 40 && !_isDisposed && mp == _mediaPlayer; i++)
+                    {
+                        if (mp.Length > 0) break;
+                        await Task.Delay(50);
+                    }
+                    if (_isDisposed || mp != _mediaPlayer) return;
+                    DispatcherQueue.TryEnqueue(() =>
+                    {
+                        if (_isDisposed || mp != _mediaPlayer) return;
+                        foreach (string uri in savedExtSubs)
+                            mp.AddSlave(MediaSlaveType.Subtitle, uri, true);
+                        if (savedTime > 0) mp.Time = savedTime;
+                        if (savedAudioDelay != 0) mp.SetAudioDelay(savedAudioDelay);
+                        if (savedSubDelay != 0) mp.SetSpuDelay(savedSubDelay);
+                        if (savedAudioTrack >= 0) mp.SetAudioTrack(savedAudioTrack);
+                        if (_subSettings.Enabled && savedSubTrack >= 0) mp.SetSpu(savedSubTrack);
+                        if (!wasPlaying) mp.Pause();
+                        ShowIdleScreen(mp.VideoTrackCount <= 0 && string.IsNullOrEmpty(_activeVisualization));
+                        RefreshAllDynamicMenus();
+                    });
+                });
+            }
+
+            ShowOsd(osdMessage ?? "Subtitle settings applied");
+        }
+        catch (Exception ex)
+        {
+            Log($"RELOAD FAILED: {ex}");
+            ShowOsd($"Subtitle reload failed: {ex.Message}");
+        }
+        finally { _reloadingEngine = false; }
+    }
+
     // ==================== PLAYBACK EVENTS ====================
     private void ShowIdleScreen(bool show)
     {
@@ -309,13 +733,15 @@ public sealed partial class MainWindow : Window
     {
         PlayPauseIcon.Glyph = "\uE769";
         MenuPlayPause.Text = "Pause";
-        ShowIdleScreen((_mediaPlayer?.VideoTrackCount ?? 0) <= 0);
+        ShowIdleScreen((_mediaPlayer?.VideoTrackCount ?? 0) <= 0 && string.IsNullOrEmpty(_activeVisualization));
         if (_isFullscreen && _controlsVisibleInFs)
         {
             _fsHideTimer.Stop();
             _fsHideTimer.Start();
         }
         RefreshAllDynamicMenus();
+        RefreshAudioDeviceMenu();
+        UpdatePlaybackMenuStates();
         UpdateTitle();
     }
 
@@ -324,6 +750,7 @@ public sealed partial class MainWindow : Window
         PlayPauseIcon.Glyph = "\uE768";
         MenuPlayPause.Text = "Play";
         _fsHideTimer.Stop();
+        UpdatePlaybackMenuStates();
         if (_isFullscreen) SetFullscreenControlsVisible(true);
     }
 
@@ -340,7 +767,10 @@ public sealed partial class MainWindow : Window
         SetWindowTitle(null);
         _abStartMs = -1;
         _abEndMs = -1;
-        MenuABLoop.Text = "A→B Loop: Set Point A";
+        _abLoopLabel = "A→B Loop: Set Point A";
+        SyncAdvABLoopButton();
+        RefreshTitleChapterMenus();
+        UpdatePlaybackMenuStates();
     }
 
     private void OnEndReached()
@@ -360,9 +790,10 @@ public sealed partial class MainWindow : Window
         UpdateDurationText(_mediaPlayer?.Time ?? 0, lengthMs);
         if (_currentItem != null)
             _currentItem.DurationText = FormatTime(lengthMs);
-        if (_mediaPlayer?.VideoTrackCount > 0 && _mediaPlayer.IsPlaying)
+        if ((_mediaPlayer?.VideoTrackCount > 0 || !string.IsNullOrEmpty(_activeVisualization)) && _mediaPlayer?.IsPlaying == true)
             ShowIdleScreen(false);
         RefreshTitleChapterMenus();
+        UpdatePlaybackMenuStates();
     }
 
     private void OnTimeChanged(long timeMs)
@@ -395,8 +826,11 @@ public sealed partial class MainWindow : Window
         if (lengthMs <= 0)
         {
             DurationText.Text = _showRemainingTime ? "−00:00" : "00:00";
+            if (StatusBarTime != null) StatusBarTime.Text = "00:00 / 00:00";
             return;
         }
+        if (StatusBarTime != null)
+            StatusBarTime.Text = $"{FormatTime(Math.Max(0, timeMs))} / {FormatTime(lengthMs)}";
         if (_showRemainingTime)
         {
             long rem = Math.Max(0, lengthMs - Math.Max(0, timeMs));
@@ -449,6 +883,8 @@ public sealed partial class MainWindow : Window
         _appWindow.Title = _activeWindowVideoTitle != null
             ? $"{_activeWindowVideoTitle} - VLC media player"
             : "VLC media player";
+        if (StatusBarTitle != null)
+            StatusBarTitle.Text = _activeWindowVideoTitle ?? "Ready";
         UpdateTitleDisplay();
     }
 
@@ -623,9 +1059,11 @@ public sealed partial class MainWindow : Window
         PlaylistView.SelectedItem = item;
         _audioDelayUs = 0;
         _subDelayUs = 0;
+        _loadedExternalSubUris.Clear();
         _abStartMs = -1;
         _abEndMs = -1;
-        MenuABLoop.Text = "A→B Loop: Set Point A";
+        _abLoopLabel = "A→B Loop: Set Point A";
+        SyncAdvABLoopButton();
 
         using var media = item.IsNetworkUri
             ? new Media(_libVLC, new Uri(item.Source))
@@ -650,7 +1088,13 @@ public sealed partial class MainWindow : Window
         if (target >= _allItems.Count)
         {
             if (_loopMode == LoopMode.All || !fromEndReached) target = 0;
-            else { ShowIdleScreen(true); _mediaPlayer?.Stop(); return; }
+            else
+            {
+                if (_quitAtEnd) { Close(); return; }
+                ShowIdleScreen(true);
+                _mediaPlayer?.Stop();
+                return;
+            }
         }
         PlayItem(_allItems[target]);
     }
@@ -755,7 +1199,9 @@ public sealed partial class MainWindow : Window
         var file = await CreateFilePicker(".srt", ".ass", ".ssa", ".sub", ".vtt", "*").PickSingleFileAsync();
         if (file != null)
         {
-            _mediaPlayer.AddSlave(MediaSlaveType.Subtitle, new Uri(file.Path).AbsoluteUri, true);
+            string uri = new Uri(file.Path).AbsoluteUri;
+            _mediaPlayer.AddSlave(MediaSlaveType.Subtitle, uri, true);
+            if (!_loadedExternalSubUris.Contains(uri)) _loadedExternalSubUris.Add(uri);
             ShowOsd($"Subtitle: {file.Name}");
             RefreshAllDynamicMenus();
         }
@@ -780,7 +1226,9 @@ public sealed partial class MainWindow : Window
                 string ext = Path.GetExtension(f.Path).ToLowerInvariant();
                 if (ext is ".srt" or ".ass" or ".ssa" or ".sub" or ".vtt")
                 {
-                    _mediaPlayer?.AddSlave(MediaSlaveType.Subtitle, new Uri(f.Path).AbsoluteUri, true);
+                    string uri = new Uri(f.Path).AbsoluteUri;
+                    _mediaPlayer?.AddSlave(MediaSlaveType.Subtitle, uri, true);
+                    if (!_loadedExternalSubUris.Contains(uri)) _loadedExternalSubUris.Add(uri);
                     ShowOsd($"Subtitle loaded: {f.Name}");
                 }
                 else mediaPaths.Add(f.Path);
@@ -835,7 +1283,7 @@ public sealed partial class MainWindow : Window
         playbackSub.Items.Add(MakeItem("Jump +10s", null, JumpForward_Click));
         playbackSub.Items.Add(MakeItem("Jump −10s", null, JumpBackward_Click));
         playbackSub.Items.Add(MakeItem("Go to Time...", null, GoToTime_Click));
-        playbackSub.Items.Add(MakeItem(MenuABLoop.Text, null, ABLoop_Click));
+        playbackSub.Items.Add(MakeItem(_abLoopLabel, null, ABLoop_Click));
         playbackSub.Items.Add(MakeItem("Next Frame", null, NextFrame_Click));
         menu.Items.Add(playbackSub);
 
@@ -865,8 +1313,8 @@ public sealed partial class MainWindow : Window
         videoSub.Items.Add(new MenuFlyoutSeparator());
         videoSub.Items.Add(MakeItem("Take Snapshot", null, Snapshot_Click));
         videoSub.Items.Add(new MenuFlyoutSeparator());
-        var aotToggle = new ToggleMenuFlyoutItem { Text = "Always on Top", IsChecked = _overlappedPresenter?.IsAlwaysOnTop == true };
-        aotToggle.Click += (_, _) => { MenuAlwaysOnTop.IsChecked = aotToggle.IsChecked; ToggleAlwaysOnTop_Click(this, new RoutedEventArgs()); };
+        var aotToggle = new ToggleMenuFlyoutItem { Text = "Always on Top", IsChecked = _isAlwaysOnTop };
+        aotToggle.Click += (_, _) => SetAlwaysOnTop(aotToggle.IsChecked);
         videoSub.Items.Add(aotToggle);
         menu.Items.Add(videoSub);
 
@@ -878,6 +1326,8 @@ public sealed partial class MainWindow : Window
         subSub.Items.Add(MakeItem("Delay +50 ms", null, SubDelayPlus_Click));
         subSub.Items.Add(MakeItem("Delay −50 ms", null, SubDelayMinus_Click));
         subSub.Items.Add(MakeItem("Reset Delay (0 ms)", null, SubDelayReset_Click));
+        subSub.Items.Add(new MenuFlyoutSeparator());
+        subSub.Items.Add(MakeItem("Subtitle Font & Style...", "\uE713", SubtitleSettings_Click));
         menu.Items.Add(subSub);
 
         menu.Items.Add(new MenuFlyoutSeparator());
@@ -889,20 +1339,20 @@ public sealed partial class MainWindow : Window
             (_, _) => SetFullscreen(!_isFullscreen)));
 
         var viewSub = new MenuFlyoutSubItem { Text = "View" };
-        var plToggle = new ToggleMenuFlyoutItem { Text = "Playlist", IsChecked = PlaylistSplitView.IsPaneOpen };
+        var plToggle = new ToggleMenuFlyoutItem { Text = "Playlist", IsChecked = _isPlaylistOpen };
         plToggle.Click += TogglePlaylist_Click;
         viewSub.Items.Add(plToggle);
 
-        var minToggle = new ToggleMenuFlyoutItem { Text = "Minimal Interface", IsChecked = MenuMinimal.IsChecked };
-        minToggle.Click += (_, _) => { MenuMinimal.IsChecked = minToggle.IsChecked; ToggleMinimal_Click(this, new RoutedEventArgs()); };
+        var minToggle = new ToggleMenuFlyoutItem { Text = "Minimal Interface", IsChecked = _isMinimal };
+        minToggle.Click += (_, _) => SetMinimal(minToggle.IsChecked);
         viewSub.Items.Add(minToggle);
 
         var denseToggle = new ToggleMenuFlyoutItem { Text = "Dense Interface", IsChecked = _isDense };
         denseToggle.Click += (_, _) => SetDense(!_isDense, showOsd: true);
         viewSub.Items.Add(denseToggle);
 
-        var viewAotToggle = new ToggleMenuFlyoutItem { Text = "Always on Top", IsChecked = _overlappedPresenter?.IsAlwaysOnTop == true };
-        viewAotToggle.Click += (_, _) => { MenuAlwaysOnTop.IsChecked = viewAotToggle.IsChecked; ToggleAlwaysOnTop_Click(this, new RoutedEventArgs()); };
+        var viewAotToggle = new ToggleMenuFlyoutItem { Text = "Always on Top", IsChecked = _isAlwaysOnTop };
+        viewAotToggle.Click += (_, _) => SetAlwaysOnTop(viewAotToggle.IsChecked);
         viewSub.Items.Add(viewAotToggle);
         menu.Items.Add(viewSub);
 
@@ -972,18 +1422,26 @@ public sealed partial class MainWindow : Window
         try
         {
             var devices = _mediaPlayer?.AudioOutputDeviceEnum;
-            string? current = _mediaPlayer?.OutputDevice;
+            string current = _selectedAudioDeviceId;
             if (devices == null || devices.Length == 0)
             {
                 sub.Items.Add(new MenuFlyoutItem { Text = "Default", IsEnabled = false });
                 return sub;
             }
+            if (!devices.Any(d => (d.DeviceIdentifier ?? "") == current))
+                current = "";
             foreach (var dev in devices)
             {
-                string devId = dev.DeviceIdentifier;
-                string desc = string.IsNullOrWhiteSpace(dev.Description) ? devId : dev.Description;
+                string devId = dev.DeviceIdentifier ?? "";
+                string desc = string.IsNullOrWhiteSpace(dev.Description) ? (devId == "" ? "Default" : devId) : dev.Description;
                 var mi = new ToggleMenuFlyoutItem { Text = desc, IsChecked = devId == current };
-                mi.Click += (_, _) => { _mediaPlayer?.SetOutputDevice(devId); ShowOsd($"Audio: {desc}"); RefreshAudioDeviceMenu(); };
+                mi.Click += (_, _) =>
+                {
+                    _selectedAudioDeviceId = devId;
+                    _mediaPlayer?.SetOutputDevice(devId);
+                    ShowOsd($"Audio: {desc}");
+                    RefreshAudioDeviceMenu();
+                };
                 sub.Items.Add(mi);
             }
         }
@@ -1094,20 +1552,24 @@ public sealed partial class MainWindow : Window
     private MenuFlyoutSubItem BuildStereoSubmenu()
     {
         var sub = new MenuFlyoutSubItem { Text = "Stereo Mode" };
-        var opts = new[] {
-            ("Stereo", AudioOutputChannel.Stereo), ("Reverse Stereo", AudioOutputChannel.RStereo),
-            ("Left", AudioOutputChannel.Left), ("Right", AudioOutputChannel.Right),
-            ("Dolby Surround", AudioOutputChannel.Dolbys)
-        };
-        foreach (var o in opts)
+        var opts = GetStereoModeOptions();
+        if (opts.Length == 0)
         {
-            var mi = new ToggleMenuFlyoutItem { Text = o.Item1, IsChecked = o.Item2 == _currentStereo };
-            var ch = o.Item2; string lbl = o.Item1;
+            sub.IsEnabled = false;
+            sub.Items.Add(new MenuFlyoutItem { Text = "Unavailable", IsEnabled = false });
+            return sub;
+        }
+        int current = GetCurrentStereoChannel(opts);
+        foreach (var (label, chVal) in opts)
+        {
+            var mi = new ToggleMenuFlyoutItem { Text = label, IsChecked = chVal == current };
+            int val = chVal;
+            string lbl = label;
             mi.Click += (_, _) =>
             {
-                _currentStereo = ch;
-                _mediaPlayer?.SetChannel(ch);
-                SyncRadioGroup(StereoModeMenu, ch.ToString());
+                _currentStereo = (AudioOutputChannel)val;
+                _mediaPlayer?.SetChannel((AudioOutputChannel)val);
+                SyncRadioGroup(StereoModeMenu, val.ToString());
                 ShowOsd($"Stereo: {lbl}");
             };
             sub.Items.Add(mi);
@@ -1115,11 +1577,92 @@ public sealed partial class MainWindow : Window
         return sub;
     }
 
+    private (string Label, int Value)[] GetStereoModeOptions()
+    {
+        uint channels = 0;
+        if (_mediaPlayer?.Media?.Tracks != null)
+        {
+            int activeAudioId = _mediaPlayer.AudioTrack;
+            foreach (var tr in _mediaPlayer.Media.Tracks)
+            {
+                if (tr.TrackType != TrackType.Audio) continue;
+                if (activeAudioId <= 0 || tr.Id == activeAudioId)
+                {
+                    channels = tr.Data.Audio.Channels;
+                    if (tr.Id == activeAudioId) break;
+                }
+            }
+        }
+
+        if (channels == 1)
+            return Array.Empty<(string, int)>();
+        if (channels == 2)
+            return new[]
+            {
+                ("Mono", 7), ("Stereo", 1), ("Left", 3), ("Right", 4), ("Reverse stereo", 2)
+            };
+        // Multichannel (e.g. 5.1/7.1) or unknown — matches VLC's output.c order
+        return new[]
+        {
+            ("Mono", 7), ("Original", 0), ("Stereo", 1), ("Headphones", 6)
+        };
+    }
+
+    private int GetCurrentStereoChannel((string Label, int Value)[] opts)
+    {
+        int ch = _mediaPlayer != null ? (int)_mediaPlayer.Channel : (int)_currentStereo;
+        if (ch == (int)AudioOutputChannel.Error || !opts.Any(o => o.Value == ch))
+        {
+            if (_currentStereo != AudioOutputChannel.Error && opts.Any(o => o.Value == (int)_currentStereo))
+                ch = (int)_currentStereo;
+            else if (opts.Any(o => o.Value == 0))
+                ch = 0; // Original (multichannel default in VLC output.c)
+            else if (opts.Any(o => o.Value == 1))
+                ch = 1; // Stereo (2ch default in VLC output.c)
+            else if (opts.Length > 0)
+                ch = opts[0].Value;
+        }
+        return ch;
+    }
+
+    private void RefreshStereoModeMenu()
+    {
+        StereoModeMenu.Items.Clear();
+        bool hasMedia = _mediaPlayer?.Media != null && _currentItem != null;
+        var opts = GetStereoModeOptions();
+        StereoModeMenu.IsEnabled = hasMedia && (_mediaPlayer?.AudioTrackDescription?.Length ?? 0) > 0 && opts.Length > 0;
+        if (opts.Length == 0)
+        {
+            StereoModeMenu.Items.Add(new MenuFlyoutItem { Text = "Unavailable", IsEnabled = false });
+            return;
+        }
+        int current = GetCurrentStereoChannel(opts);
+        foreach (var (label, chVal) in opts)
+        {
+            var mi = new ToggleMenuFlyoutItem
+            {
+                Text = label,
+                Tag = chVal.ToString(),
+                IsChecked = chVal == current
+            };
+            int val = chVal;
+            string lbl = label;
+            mi.Click += (_, _) =>
+            {
+                _currentStereo = (AudioOutputChannel)val;
+                _mediaPlayer?.SetChannel((AudioOutputChannel)val);
+                SyncRadioGroup(StereoModeMenu, val.ToString());
+                ShowOsd($"Stereo: {lbl}");
+            };
+            StereoModeMenu.Items.Add(mi);
+        }
+    }
+
     private static void SyncRadioGroup(MenuFlyoutSubItem menu, string activeTag)
     {
         foreach (var item in menu.Items)
         {
-            if (item is RadioMenuFlyoutItem radio)
+            if (item is ToggleMenuFlyoutItem radio)
                 radio.IsChecked = string.Equals(radio.Tag as string ?? "", activeTag, StringComparison.Ordinal);
         }
     }
@@ -1169,7 +1712,7 @@ public sealed partial class MainWindow : Window
         {
             _abStartMs = _mediaPlayer.Time;
             _abEndMs = -1;
-            MenuABLoop.Text = $"A→B Loop: Set Point B (A={FormatTime(_abStartMs)})";
+            _abLoopLabel = $"A→B Loop: Set Point B (A={FormatTime(_abStartMs)})";
             ShowOsd($"Loop A: {FormatTime(_abStartMs)}");
         }
         else if (_abEndMs < 0)
@@ -1177,7 +1720,7 @@ public sealed partial class MainWindow : Window
             if (_mediaPlayer.Time > _abStartMs + 200)
             {
                 _abEndMs = _mediaPlayer.Time;
-                MenuABLoop.Text = $"A→B Loop: Clear ({FormatTime(_abStartMs)}–{FormatTime(_abEndMs)})";
+                _abLoopLabel = $"A→B Loop: Clear ({FormatTime(_abStartMs)}–{FormatTime(_abEndMs)})";
                 ShowOsd($"Loop A–B: {FormatTime(_abStartMs)} – {FormatTime(_abEndMs)}");
             }
             else ShowOsd("Point B must be after Point A");
@@ -1186,9 +1729,33 @@ public sealed partial class MainWindow : Window
         {
             _abStartMs = -1;
             _abEndMs = -1;
-            MenuABLoop.Text = "A→B Loop: Set Point A";
+            _abLoopLabel = "A→B Loop: Set Point A";
             ShowOsd("A–B Loop cleared");
         }
+        SyncAdvABLoopButton();
+    }
+
+    private void SyncAdvABLoopButton()
+    {
+        if (AdvABLoopBtn == null) return;
+        AdvABLoopBtn.IsChecked = _abStartMs >= 0;
+        ToolTipService.SetToolTip(AdvABLoopBtn, _abLoopLabel);
+    }
+
+    private void ToggleAdvancedControls_Click(object sender, RoutedEventArgs e)
+    {
+        _showAdvancedControls = !_showAdvancedControls;
+        AdvancedControlsTickIcon.Opacity = _showAdvancedControls ? 1 : 0;
+        AdvancedControlsRow.Visibility = _showAdvancedControls ? Visibility.Visible : Visibility.Collapsed;
+        ShowOsd(_showAdvancedControls ? "Advanced Controls: On" : "Advanced Controls: Off");
+    }
+
+    private void ToggleStatusBar_Click(object sender, RoutedEventArgs e)
+    {
+        _showStatusBar = !_showStatusBar;
+        StatusBarTickIcon.Opacity = _showStatusBar ? 1 : 0;
+        StatusBarRow.Visibility = _showStatusBar ? Visibility.Visible : Visibility.Collapsed;
+        ShowOsd(_showStatusBar ? "Status Bar: On" : "Status Bar: Off");
     }
 
     private void SeekSlider_PointerPressed(object sender, PointerRoutedEventArgs e) => _isSeeking = true;
@@ -1268,27 +1835,77 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void AlwaysFit_Click(object sender, RoutedEventArgs e)
+    {
+        _alwaysFitWindow = !_alwaysFitWindow;
+        AlwaysFitTickIcon.Opacity = _alwaysFitWindow ? 1 : 0;
+        if (_mediaPlayer != null)
+            _mediaPlayer.Scale = _alwaysFitWindow ? 0f : ZoomOptions[_zoomIdx].Scale;
+        ShowOsd(_alwaysFitWindow ? "Always Fit Window: On" : $"Zoom: {ZoomOptions[_zoomIdx].Label}");
+    }
+
     private void ApplyZoom(int idx)
     {
         _zoomIdx = ((idx % ZoomOptions.Length) + ZoomOptions.Length) % ZoomOptions.Length;
+        _alwaysFitWindow = false;
         if (_mediaPlayer != null) _mediaPlayer.Scale = ZoomOptions[_zoomIdx].Scale;
         SyncRadioGroup(ZoomMenu, ZoomOptions[_zoomIdx].Tag);
+        AlwaysFitTickIcon.Opacity = 0;
         ShowOsd($"Zoom: {ZoomOptions[_zoomIdx].Label}");
     }
 
     private void CycleZoom() => ApplyZoom(_zoomIdx + 1);
 
-    private void Deinterlace_Click(object sender, RoutedEventArgs e)
+    private void DeinterlaceState_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is MenuFlyoutItem mi)
-            ApplyDeinterlace(mi.Tag as string ?? "", mi.Text);
+        if (sender is not MenuFlyoutItem mi || !int.TryParse(mi.Tag as string, out int state)) return;
+        _deinterlaceState = state;
+        if (state == 1)
+        {
+            string eff = _deinterlaceMode == "auto" ? "blend" : _deinterlaceMode;
+            _currentDeinterlace = eff;
+            _mediaPlayer?.SetDeinterlace(eff);
+        }
+        else
+        {
+            _currentDeinterlace = "";
+            _mediaPlayer?.SetDeinterlace(null);
+        }
+        SyncRadioGroup(DeinterlaceMenu, state.ToString());
+        ShowOsd($"Deinterlace: {mi.Text}");
+    }
+
+    private void DeinterlaceMode_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not MenuFlyoutItem mi) return;
+        _deinterlaceMode = mi.Tag as string ?? "auto";
+        SyncRadioGroup(DeinterlaceModeMenu, _deinterlaceMode);
+        if (_deinterlaceState == 1)
+        {
+            string eff = _deinterlaceMode == "auto" ? "blend" : _deinterlaceMode;
+            _currentDeinterlace = eff;
+            _mediaPlayer?.SetDeinterlace(eff);
+        }
+        ShowOsd($"Deinterlace mode: {mi.Text}");
     }
 
     private void ApplyDeinterlace(string mode, string label)
     {
-        _currentDeinterlace = mode;
-        _mediaPlayer?.SetDeinterlace(string.IsNullOrEmpty(mode) ? null : mode);
-        SyncRadioGroup(DeinterlaceMenu, mode);
+        if (string.IsNullOrEmpty(mode))
+        {
+            _deinterlaceState = 0;
+            _currentDeinterlace = "";
+            _mediaPlayer?.SetDeinterlace(null);
+        }
+        else
+        {
+            _deinterlaceState = 1;
+            _deinterlaceMode = mode;
+            _currentDeinterlace = mode;
+            _mediaPlayer?.SetDeinterlace(mode);
+        }
+        SyncRadioGroup(DeinterlaceMenu, _deinterlaceState.ToString());
+        SyncRadioGroup(DeinterlaceModeMenu, _deinterlaceMode);
         ShowOsd($"Deinterlace: {label}");
     }
 
@@ -1304,13 +1921,23 @@ public sealed partial class MainWindow : Window
     // ==================== AUDIO, SUBTITLE, DELAY & CYCLING ====================
     private void StereoMode_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is MenuFlyoutItem mi && Enum.TryParse<AudioOutputChannel>(mi.Tag as string, out var ch))
+        if (sender is MenuFlyoutItem mi && int.TryParse(mi.Tag as string, out int chVal))
         {
-            _currentStereo = ch;
-            _mediaPlayer?.SetChannel(ch);
-            SyncRadioGroup(StereoModeMenu, ch.ToString());
+            _currentStereo = (AudioOutputChannel)chVal;
+            _mediaPlayer?.SetChannel((AudioOutputChannel)chVal);
+            SyncRadioGroup(StereoModeMenu, chVal.ToString());
             ShowOsd($"Stereo: {mi.Text}");
         }
+    }
+
+    private void Visualization_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not MenuFlyoutItem mi) return;
+        string vis = mi.Tag as string ?? "";
+        if (vis == _activeVisualization) return;
+        _activeVisualization = vis;
+        SyncRadioGroup(VisualizationsMenu, vis);
+        ReloadLibVlcWithSubtitleSettings(string.IsNullOrEmpty(vis) ? "Visualization: Off" : $"Visualization: {mi.Text}");
     }
 
     private void AudioDelayPlus_Click(object sender, RoutedEventArgs e) => AdjustAudioDelay(50_000);
@@ -1418,6 +2045,8 @@ public sealed partial class MainWindow : Window
         _currentRate = (float)Math.Round(rate, 2);
         _mediaPlayer?.SetRate(_currentRate);
         if (SpeedBtn != null) SpeedBtn.Content = $"{_currentRate:0.00}×";
+        if (SpeedFlyoutResetBtn != null) SpeedFlyoutResetBtn.Content = $"{_currentRate:0.00}×";
+        if (StatusBarSpeed != null) StatusBarSpeed.Text = $"{_currentRate:0.00}×";
         if (SpeedSlider != null && Math.Abs(SpeedSlider.Value - _currentRate) > 0.01)
             SpeedSlider.Value = _currentRate;
         if (showOsd) ShowOsd($"Speed {_currentRate:0.00}×");
@@ -1517,8 +2146,8 @@ public sealed partial class MainWindow : Window
         int seq = ++_fullscreenTransitionSeq;
 
         FullscreenBtn.IsChecked = enable;
-        MenuFullscreen.IsChecked = enable;
-        MenuViewFullscreen.IsChecked = enable;
+        FullscreenTickIcon.Opacity = enable ? 1 : 0;
+        ViewFullscreenTickIcon.Opacity = enable ? 1 : 0;
         FullscreenIcon.Glyph = enable ? "\uE73F" : "\uE740";
 
         // Detach animations during layout/presenter switch so the bar never jumps or lags mid-transition
@@ -1534,25 +2163,20 @@ public sealed partial class MainWindow : Window
         {
             _fsHideTimer.Stop();
             _wasMaximized = _overlappedPresenter?.State == OverlappedPresenterState.Maximized;
-            _wasPlaylistOpen = PlaylistSplitView.IsPaneOpen;
+            _wasPlaylistOpen = _isPlaylistOpen;
 
-            // Hide chrome & expand Stage/SplitView over all rows so Light-mode Mica/titlebar can never leak 1px at top/bottom
+            // Hide chrome & expand Stage over all rows so Light-mode Mica/titlebar can never leak 1px at top/bottom
             _windowBackdrop ??= SystemBackdrop;
             SystemBackdrop = null;
             ExtendsContentIntoTitleBar = false;
             TitleBarRow.Height = new GridLength(0);
             AppTitleBar.Visibility = Visibility.Collapsed;
             MenuBarHost.Visibility = Visibility.Collapsed;
-            Grid.SetRow(PlaylistSplitView, 0);
-            Grid.SetRowSpan(PlaylistSplitView, 3);
-            PlaylistSplitView.Background = _blackBrush;
+            Grid.SetRow(StageContainer, 0);
+            Grid.SetRowSpan(StageContainer, 3);
             if (_wasPlaylistOpen)
-            {
-                PlaylistSplitView.DisplayMode = SplitViewDisplayMode.Overlay;
-                PlaylistSplitView.IsPaneOpen = false;
-            }
+                SetPlaylistOpen(false, animate: false);
             PlaylistBtn.IsChecked = false;
-            MenuPlaylist.IsChecked = false;
 
             // Opaque black root during fullscreen; apply frosted Acrylic glass brush after presenter settles
             RootGrid.Background = _blackBrush;
@@ -1585,6 +2209,7 @@ public sealed partial class MainWindow : Window
             {
                 if (_isDisposed || seq != _fullscreenTransitionSeq || !_isFullscreen) return;
                 SetDwmFullscreenBorder(true);
+                ApplyPlaylistCardMargin();
                 ControlBar.Background = GetThemeBrush("FullscreenControlBarBrush");
                 ControlBar.OpacityTransition = _barOpacityTransition;
                 ControlBar.TranslationTransition = _barTranslationTransition;
@@ -1608,9 +2233,9 @@ public sealed partial class MainWindow : Window
                 _overlappedPresenter?.Maximize();
 
             RootGrid.Background = _transparentBrush;
-            PlaylistSplitView.Background = _transparentBrush;
-            Grid.SetRow(PlaylistSplitView, 2);
-            Grid.SetRowSpan(PlaylistSplitView, 1);
+            Grid.SetRow(StageContainer, 2);
+            Grid.SetRowSpan(StageContainer, 1);
+            ApplyPlaylistCardMargin();
             if (_windowBackdrop != null)
                 SystemBackdrop = _windowBackdrop;
             ControlBar.Background = GetThemeBrush("TransportBarAcrylicBrush");
@@ -1618,7 +2243,7 @@ public sealed partial class MainWindow : Window
 
             TitleBarRow.Height = new GridLength(_isDense ? 30 : 36);
             AppTitleBar.Visibility = Visibility.Visible;
-            MenuBarHost.Visibility = MenuMinimal.IsChecked ? Visibility.Collapsed : Visibility.Visible;
+            MenuBarHost.Visibility = _isMinimal ? Visibility.Collapsed : Visibility.Visible;
 
             Grid.SetRow(ControlBar, 1);
             DockedBarRow.Height = GridLength.Auto;
@@ -1630,19 +2255,13 @@ public sealed partial class MainWindow : Window
             ControlBar.CornerRadius = new CornerRadius(0);
             ControlBar.BorderThickness = new Thickness(0);
 
-            // Snap docked bar directly back to full visibility (zero 220ms fade-in delay on exit)
             _controlsVisibleInFs = true;
             ControlBar.Opacity = 1;
             ControlBar.IsHitTestVisible = true;
             ControlBar.Translation = Vector3.Zero;
 
-            PlaylistSplitView.DisplayMode = SplitViewDisplayMode.Inline;
             if (_wasPlaylistOpen)
-            {
-                PlaylistSplitView.IsPaneOpen = true;
-                PlaylistBtn.IsChecked = true;
-                MenuPlaylist.IsChecked = true;
-            }
+                SetPlaylistOpen(true, animate: false);
 
             DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
             {
@@ -1670,7 +2289,7 @@ public sealed partial class MainWindow : Window
         _controlsVisibleInFs = visible;
         ControlBar.Opacity = visible ? 1 : 0;
         ControlBar.IsHitTestVisible = visible;
-        ControlBar.Translation = new Vector3(0, visible ? 0 : 16, 0);
+        ControlBar.Translation = new Vector3(GetFullscreenBarOffsetX(), visible ? 0 : 16, 0);
     }
 
     private void RootGrid_PointerMoved(object sender, PointerRoutedEventArgs e)
@@ -1756,18 +2375,72 @@ public sealed partial class MainWindow : Window
     }
 
     // ==================== PLAYLIST, EQ, VIEW ====================
-    private void TogglePlaylist_Click(object sender, RoutedEventArgs e)
+    private void TogglePlaylist_Click(object sender, RoutedEventArgs e) => SetPlaylistOpen(!_isPlaylistOpen);
+    private void ClosePlaylist_Click(object sender, RoutedEventArgs e) => SetPlaylistOpen(false);
+
+    private float GetFullscreenBarOffsetX()
     {
-        bool open = !PlaylistSplitView.IsPaneOpen;
-        PlaylistSplitView.IsPaneOpen = open;
-        PlaylistBtn.IsChecked = open;
-        MenuPlaylist.IsChecked = open;
+        if (!_isFullscreen || !_isPlaylistOpen) return 0f;
+        double reserved = _isDense ? 284 : 350;
+        return -(float)(reserved / 2.0);
     }
-    private void ClosePlaylist_Click(object sender, RoutedEventArgs e)
+
+    private void UpdateFullscreenBarLayout()
     {
-        PlaylistSplitView.IsPaneOpen = false;
-        PlaylistBtn.IsChecked = false;
-        MenuPlaylist.IsChecked = false;
+        if (!_isFullscreen) return;
+        double stdMaxW = _isDense ? 780 : 960;
+        double sidePad = _isDense ? 16 : 24;
+        if (_isPlaylistOpen && StageContainer.ActualWidth > 0)
+        {
+            double reserved = _isDense ? 284 : 350;
+            ControlBar.MaxWidth = Math.Min(stdMaxW, Math.Max(420, StageContainer.ActualWidth - reserved - sidePad * 2));
+        }
+        else
+        {
+            ControlBar.MaxWidth = stdMaxW;
+        }
+        ControlBar.Translation = new Vector3(GetFullscreenBarOffsetX(), _controlsVisibleInFs ? 0 : 16, 0);
+    }
+
+    private void ApplyPlaylistCardMargin()
+    {
+        // Keep Playlist full height in both windowed and fullscreen; the fullscreen controller slides left beside it
+        PlaylistPaneBorder.Margin = _isDense
+            ? new Thickness(0, 8, 8, 8)
+            : new Thickness(0, 12, 12, 12);
+    }
+
+    private void SetPlaylistOpen(bool open, bool animate = true)
+    {
+        _isPlaylistOpen = open;
+        PlaylistBtn.IsChecked = open;
+
+        ApplyPlaylistCardMargin();
+        if (_isFullscreen)
+            UpdateFullscreenBarLayout();
+        float targetZ = _isDense ? 12f : 16f;
+        float offscreenX = (float)(PlaylistPaneBorder.Width + 24);
+        OsdBadge.Translation = new Vector3(open ? -(float)(PlaylistPaneBorder.Width + 12) : 0f, 0f, 0f);
+
+        if (!animate)
+        {
+            PlaylistPaneBorder.OpacityTransition = null;
+            PlaylistPaneBorder.TranslationTransition = null;
+            PlaylistPaneBorder.IsHitTestVisible = open;
+            PlaylistPaneBorder.Opacity = open ? 1 : 0;
+            PlaylistPaneBorder.Translation = new Vector3(open ? 0f : offscreenX, 0f, targetZ);
+            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+            {
+                if (_isDisposed) return;
+                PlaylistPaneBorder.OpacityTransition = _plOpacityTransition;
+                PlaylistPaneBorder.TranslationTransition = _plTranslationTransition;
+            });
+            return;
+        }
+
+        PlaylistPaneBorder.IsHitTestVisible = open;
+        PlaylistPaneBorder.Opacity = open ? 1 : 0;
+        PlaylistPaneBorder.Translation = new Vector3(open ? 0f : offscreenX, 0f, targetZ);
     }
     private void PlaylistSearchBox_TextChanged(object sender, TextChangedEventArgs e) => ApplyPlaylistFilter();
     private void PlaylistView_DoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
@@ -1800,13 +2473,17 @@ public sealed partial class MainWindow : Window
         if (_isFullscreen) SetFullscreenControlsVisible(true);
         EqFlyout.ShowAt(EqBtn);
     }
-    private void ToggleMinimal_Click(object sender, RoutedEventArgs e)
+    private void ToggleMinimal_Click(object sender, RoutedEventArgs e) => SetMinimal(!_isMinimal);
+
+    private void SetMinimal(bool minimal)
     {
+        _isMinimal = minimal;
+        MinimalTickIcon.Opacity = minimal ? 1 : 0;
         if (_isFullscreen) return;
-        MenuBarHost.Visibility = MenuMinimal.IsChecked ? Visibility.Collapsed : Visibility.Visible;
+        MenuBarHost.Visibility = minimal ? Visibility.Collapsed : Visibility.Visible;
     }
 
-    private void ToggleDense_Click(object sender, RoutedEventArgs e) => SetDense(MenuDense.IsChecked, showOsd: true);
+    private void ToggleDense_Click(object sender, RoutedEventArgs e) => SetDense(!_isDense, showOsd: true);
 
     private void LoadSettings()
     {
@@ -1818,10 +2495,25 @@ public sealed partial class MainWindow : Window
             {
                 foreach (string line in File.ReadAllLines(SettingsFilePath))
                 {
-                    if (line.StartsWith("dense=", StringComparison.OrdinalIgnoreCase))
-                        dense = line.Substring(6).Trim().Equals("true", StringComparison.OrdinalIgnoreCase);
-                    else if (line.StartsWith("remaining=", StringComparison.OrdinalIgnoreCase))
-                        remaining = line.Substring(10).Trim().Equals("true", StringComparison.OrdinalIgnoreCase);
+                    int eq = line.IndexOf('=');
+                    if (eq <= 0) continue;
+                    string key = line.Substring(0, eq).Trim();
+                    string val = line.Substring(eq + 1).Trim();
+                    if (key.Equals("dense", StringComparison.OrdinalIgnoreCase))
+                        dense = val.Equals("true", StringComparison.OrdinalIgnoreCase);
+                    else if (key.Equals("remaining", StringComparison.OrdinalIgnoreCase))
+                        remaining = val.Equals("true", StringComparison.OrdinalIgnoreCase);
+                    else if (key.StartsWith("sub.", StringComparison.OrdinalIgnoreCase))
+                        _subSettings.ApplySettingLine(key, val);
+                    else if (key.Equals("os.apikey", StringComparison.OrdinalIgnoreCase))
+                        _osSettings.ApiKey = val;
+                    else if (key.Equals("os.username", StringComparison.OrdinalIgnoreCase))
+                        _osSettings.Username = val;
+                    else if (key.Equals("os.password", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _osSettings.Password = val;
+                        _osRememberPassword = !string.IsNullOrEmpty(val);
+                    }
                 }
             }
         }
@@ -1840,17 +2532,566 @@ public sealed partial class MainWindow : Window
     {
         try
         {
-            File.WriteAllText(
-                SettingsFilePath,
-                $"dense={(_isDense ? "true" : "false")}\r\nremaining={(_showRemainingTime ? "true" : "false")}\r\n");
+            var lines = new List<string>
+            {
+                $"dense={(_isDense ? "true" : "false")}",
+                $"remaining={(_showRemainingTime ? "true" : "false")}"
+            };
+            lines.AddRange(_subSettings.ToSettingsLines());
+            if (!string.IsNullOrWhiteSpace(_osSettings.ApiKey))
+                lines.Add($"os.apikey={_osSettings.ApiKey}");
+            if (!string.IsNullOrWhiteSpace(_osSettings.Username))
+                lines.Add($"os.username={_osSettings.Username}");
+            if (_osRememberPassword && !string.IsNullOrEmpty(_osSettings.Password))
+                lines.Add($"os.password={_osSettings.Password}");
+            File.WriteAllLines(SettingsFilePath, lines);
         }
         catch { }
+    }
+
+    // ==================== VLSUB (OpenSubtitles.com REST API v1) ====================
+    private async void VLsub_Click(object sender, RoutedEventArgs e)
+    {
+        var root = new StackPanel { Spacing = 8, Width = 540 };
+
+        // Row helper matching classic VLSub 0.11.1 layout
+        var formGrid = new Grid { RowSpacing = 6, ColumnSpacing = 8 };
+        formGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(122) });
+        formGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        formGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        for (int i = 0; i < 4; i++)
+            formGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        var langLabel = new TextBlock { Text = "Subtitles language:", VerticalAlignment = VerticalAlignment.Center };
+        var langCombo = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
+        foreach (var (name, _) in OpenSubtitlesClient.Languages) langCombo.Items.Add(name);
+        langCombo.SelectedIndex = 0;
+        var hashBtn = new Button { Content = "Search by hash", MinWidth = 128 };
+        Grid.SetRow(langLabel, 0); Grid.SetColumn(langLabel, 0);
+        Grid.SetRow(langCombo, 0); Grid.SetColumn(langCombo, 1);
+        Grid.SetRow(hashBtn, 0); Grid.SetColumn(hashBtn, 2);
+        formGrid.Children.Add(langLabel); formGrid.Children.Add(langCombo); formGrid.Children.Add(hashBtn);
+
+        string defaultTitle = _currentItem != null
+            ? Path.GetFileNameWithoutExtension(_currentItem.Title)
+            : "";
+        var titleLabel = new TextBlock { Text = "Title:", VerticalAlignment = VerticalAlignment.Center };
+        var titleBox = new TextBox { Text = defaultTitle, PlaceholderText = "Movie or show name" };
+        var nameBtn = new Button { Content = "Search by name", MinWidth = 128 };
+        Grid.SetRow(titleLabel, 1); Grid.SetColumn(titleLabel, 0);
+        Grid.SetRow(titleBox, 1); Grid.SetColumn(titleBox, 1);
+        Grid.SetRow(nameBtn, 1); Grid.SetColumn(nameBtn, 2);
+        formGrid.Children.Add(titleLabel); formGrid.Children.Add(titleBox); formGrid.Children.Add(nameBtn);
+
+        var seasonLabel = new TextBlock { Text = "Season (series):", VerticalAlignment = VerticalAlignment.Center };
+        var seasonBox = new TextBox { PlaceholderText = "Optional" };
+        Grid.SetRow(seasonLabel, 2); Grid.SetColumn(seasonLabel, 0);
+        Grid.SetRow(seasonBox, 2); Grid.SetColumn(seasonBox, 1); Grid.SetColumnSpan(seasonBox, 2);
+        formGrid.Children.Add(seasonLabel); formGrid.Children.Add(seasonBox);
+
+        var epLabel = new TextBlock { Text = "Episode (series):", VerticalAlignment = VerticalAlignment.Center };
+        var epBox = new TextBox { PlaceholderText = "Optional" };
+        Grid.SetRow(epLabel, 3); Grid.SetColumn(epLabel, 0);
+        Grid.SetRow(epBox, 3); Grid.SetColumn(epBox, 1); Grid.SetColumnSpan(epBox, 2);
+        formGrid.Children.Add(epLabel); formGrid.Children.Add(epBox);
+
+        root.Children.Add(formGrid);
+
+        // Results box
+        var results = new ObservableCollection<SubtitleSearchResult>();
+        var list = new ListView
+        {
+            ItemsSource = results,
+            Height = 200,
+            SelectionMode = ListViewSelectionMode.Single
+        };
+        var listFrame = new Border
+        {
+            BorderBrush = GetThemeBrush("CardStrokeColorDefaultBrush"),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(6),
+            Child = list
+        };
+        root.Children.Add(listFrame);
+
+        var statusText = new TextBlock
+        {
+            Text = string.IsNullOrWhiteSpace(_osSettings.ApiKey)
+                ? "Click 'Show config' to enter your free OpenSubtitles.com API key."
+                : "Ready.",
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 12,
+            Foreground = GetThemeBrush("TextFillColorSecondaryBrush")
+        };
+        root.Children.Add(statusText);
+
+        // Collapsible Help panel
+        var helpPanel = new Border
+        {
+            Visibility = Visibility.Collapsed,
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(10, 8, 10, 8),
+            Background = GetThemeBrush("CardBackgroundFillColorDefaultBrush"),
+            BorderBrush = GetThemeBrush("CardStrokeColorDefaultBrush"),
+            BorderThickness = new Thickness(1),
+            Child = new TextBlock
+            {
+                Text = "Classic OpenSubtitles.org XML-RPC was shut down, so VLsub now uses the OpenSubtitles.com REST API v1.\n" +
+                       "1. Create a free account at opensubtitles.com → API Consumers → generate an API Key.\n" +
+                       "2. Paste your API Key (+ account login for downloads) inside 'Show config'.\n" +
+                       "3. 'Search by hash' matches the exact local file release; 'Search by name' searches by title/season/episode.",
+                TextWrapping = TextWrapping.Wrap,
+                FontSize = 12
+            }
+        };
+        root.Children.Add(helpPanel);
+
+        // Collapsible Config panel
+        var apiKeyBox = new TextBox { Header = "OpenSubtitles.com API Key", Text = _osSettings.ApiKey, PlaceholderText = "Required" };
+        var userBox = new TextBox { Header = "Username (optional for search, required for download)", Text = _osSettings.Username };
+        var passBox = new PasswordBox { Header = "Password", Password = _osSettings.Password };
+        var rememberBox = new CheckBox { Content = "Remember password in local settings.txt (plaintext, gitignored)", IsChecked = _osRememberPassword };
+        var saveCfgBtn = new Button { Content = "Save config", Style = Application.Current.Resources["AccentButtonStyle"] as Style };
+        saveCfgBtn.Click += (_, _) =>
+        {
+            _osSettings.ApiKey = apiKeyBox.Text.Trim();
+            _osSettings.Username = userBox.Text.Trim();
+            _osSettings.Password = passBox.Password;
+            _osRememberPassword = rememberBox.IsChecked == true;
+            _osClient.ClearSession();
+            SaveSettings();
+            statusText.Text = string.IsNullOrWhiteSpace(_osSettings.ApiKey)
+                ? "Config saved (API key is empty)."
+                : "Config saved.";
+        };
+        var cfgPanel = new Border
+        {
+            Visibility = Visibility.Collapsed,
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(10, 8, 10, 8),
+            Background = GetThemeBrush("CardBackgroundFillColorDefaultBrush"),
+            BorderBrush = GetThemeBrush("CardStrokeColorDefaultBrush"),
+            BorderThickness = new Thickness(1),
+            Child = new StackPanel
+            {
+                Spacing = 6,
+                Children = { apiKeyBox, userBox, passBox, rememberBox, saveCfgBtn }
+            }
+        };
+        root.Children.Add(cfgPanel);
+
+        // Bottom classic VLSub button strip: Show help | Show config | Download selection
+        var bottomRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 4, 0, 0) };
+        var helpBtn = new Button { Content = "Show help" };
+        var cfgBtn = new Button { Content = "Show config" };
+        var dlBtn = new Button { Content = "Download selection", IsEnabled = false };
+        bottomRow.Children.Add(helpBtn);
+        bottomRow.Children.Add(cfgBtn);
+        bottomRow.Children.Add(dlBtn);
+        root.Children.Add(bottomRow);
+
+        helpBtn.Click += (_, _) =>
+        {
+            bool show = helpPanel.Visibility == Visibility.Collapsed;
+            helpPanel.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+            helpBtn.Content = show ? "Hide help" : "Show help";
+        };
+        cfgBtn.Click += (_, _) =>
+        {
+            bool show = cfgPanel.Visibility == Visibility.Collapsed;
+            cfgPanel.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+            cfgBtn.Content = show ? "Hide config" : "Show config";
+        };
+        list.SelectionChanged += (_, _) => dlBtn.IsEnabled = list.SelectedItem is SubtitleSearchResult;
+
+        string SelectedLangCode()
+        {
+            int idx = langCombo.SelectedIndex;
+            return idx >= 0 && idx < OpenSubtitlesClient.Languages.Length
+                ? OpenSubtitlesClient.Languages[idx].Code
+                : "en";
+        }
+
+        void ApplyInlineConfig()
+        {
+            _osSettings.ApiKey = apiKeyBox.Text.Trim();
+            _osSettings.Username = userBox.Text.Trim();
+            _osSettings.Password = passBox.Password;
+        }
+
+        hashBtn.Click += async (_, _) =>
+        {
+            ApplyInlineConfig();
+            if (_currentItem == null || _currentItem.IsNetworkUri || !File.Exists(_currentItem.Source))
+            {
+                statusText.Text = "Hash search requires a local video file to be open.";
+                return;
+            }
+            hashBtn.IsEnabled = false; nameBtn.IsEnabled = false; dlBtn.IsEnabled = false;
+            try
+            {
+                statusText.Text = "Computing movie hash...";
+                string hash = await Task.Run(() => OpenSubtitlesClient.ComputeMovieHash(_currentItem.Source));
+                statusText.Text = $"Searching hash {hash}...";
+                var found = await _osClient.SearchAsync(_osSettings, null, hash, seasonBox.Text, epBox.Text, SelectedLangCode());
+                results.Clear();
+                foreach (var r in found) results.Add(r);
+                statusText.Text = found.Count > 0
+                    ? $"Found {found.Count} subtitle(s) for hash {hash}."
+                    : $"No subtitles found for hash {hash}. Try 'Search by name'.";
+            }
+            catch (Exception ex) { statusText.Text = ex.Message; }
+            finally { hashBtn.IsEnabled = true; nameBtn.IsEnabled = true; dlBtn.IsEnabled = list.SelectedItem is SubtitleSearchResult; }
+        };
+
+        nameBtn.Click += async (_, _) =>
+        {
+            ApplyInlineConfig();
+            if (string.IsNullOrWhiteSpace(titleBox.Text))
+            {
+                statusText.Text = "Enter a title to search.";
+                return;
+            }
+            hashBtn.IsEnabled = false; nameBtn.IsEnabled = false; dlBtn.IsEnabled = false;
+            try
+            {
+                statusText.Text = $"Searching \"{titleBox.Text.Trim()}\"...";
+                var found = await _osClient.SearchAsync(_osSettings, titleBox.Text, null, seasonBox.Text, epBox.Text, SelectedLangCode());
+                results.Clear();
+                foreach (var r in found) results.Add(r);
+                statusText.Text = found.Count > 0
+                    ? $"Found {found.Count} subtitle(s)."
+                    : "No subtitles found.";
+            }
+            catch (Exception ex) { statusText.Text = ex.Message; }
+            finally { hashBtn.IsEnabled = true; nameBtn.IsEnabled = true; dlBtn.IsEnabled = list.SelectedItem is SubtitleSearchResult; }
+        };
+
+        dlBtn.Click += async (_, _) =>
+        {
+            ApplyInlineConfig();
+            if (list.SelectedItem is not SubtitleSearchResult sel) return;
+            hashBtn.IsEnabled = false; nameBtn.IsEnabled = false; dlBtn.IsEnabled = false;
+            try
+            {
+                statusText.Text = $"Downloading {sel.Release}...";
+                string videoPath = (_currentItem != null && !_currentItem.IsNetworkUri) ? _currentItem.Source : "";
+                string saved = await _osClient.DownloadAsync(_osSettings, sel.FileId, videoPath);
+                if (_mediaPlayer != null)
+                {
+                    string uri = new Uri(saved).AbsoluteUri;
+                    _mediaPlayer.AddSlave(MediaSlaveType.Subtitle, uri, true);
+                    if (!_loadedExternalSubUris.Contains(uri)) _loadedExternalSubUris.Add(uri);
+                    RefreshAllDynamicMenus();
+                }
+                statusText.Text = $"Loaded subtitle: {Path.GetFileName(saved)}";
+                ShowOsd($"Subtitle loaded: {Path.GetFileName(saved)}");
+            }
+            catch (Exception ex) { statusText.Text = ex.Message; }
+            finally { hashBtn.IsEnabled = true; nameBtn.IsEnabled = true; dlBtn.IsEnabled = list.SelectedItem is SubtitleSearchResult; }
+        };
+
+        var scroll = new ScrollViewer { Content = root, MaxHeight = 620, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+        await ShowDialogAsync("VLsub — OpenSubtitles.com", scroll, null, "Close");
+    }
+
+    // ==================== SUBTITLES / OSD PREFERENCES (Full Classic VLC) ====================
+    private async void SubtitleSettings_Click(object sender, RoutedEventArgs e)
+    {
+        var draft = _subSettings.Clone();
+        var root = new StackPanel { Spacing = 12, Width = 460 };
+
+        // Live style preview
+        var previewBg = new Border
+        {
+            Padding = new Thickness(12, 6, 12, 6),
+            CornerRadius = new CornerRadius(4),
+            HorizontalAlignment = HorizontalAlignment.Center
+        };
+        var previewText = new TextBlock
+        {
+            Text = "Subtitle Preview — AaBbCc 123",
+            HorizontalAlignment = HorizontalAlignment.Center,
+            TextAlignment = TextAlignment.Center
+        };
+        previewBg.Child = previewText;
+        var previewStage = new Border
+        {
+            Background = new SolidColorBrush(ColorHelper.FromArgb(255, 22, 22, 22)),
+            CornerRadius = new CornerRadius(6),
+            Height = 64,
+            Child = previewBg
+        };
+        previewBg.VerticalAlignment = VerticalAlignment.Center;
+        root.Children.Add(previewStage);
+
+        void RefreshPreview()
+        {
+            previewText.FontFamily = new FontFamily(string.IsNullOrWhiteSpace(draft.FontFamily) ? "Arial" : draft.FontFamily);
+            previewText.FontWeight = draft.Bold ? Microsoft.UI.Text.FontWeights.Bold : Microsoft.UI.Text.FontWeights.Normal;
+            double relPx = draft.RelFontSize switch { 20 => 13, 18 => 15, 16 => 18, 12 => 21, 6 => 25, _ => 17 };
+            previewText.FontSize = Math.Clamp(relPx * draft.TextScale / 100.0, 10, 34);
+            previewText.Foreground = new SolidColorBrush(SubtitleSettings.ToColor(draft.FontColor, (byte)Math.Clamp(draft.FontOpacity, 0, 255)));
+            previewText.Opacity = draft.Enabled ? 1.0 : 0.3;
+            previewBg.Background = draft.BackgroundEnabled
+                ? new SolidColorBrush(SubtitleSettings.ToColor(draft.BackgroundColor, (byte)Math.Clamp(draft.BackgroundOpacity, 0, 255)))
+                : new SolidColorBrush(Colors.Transparent);
+        }
+
+        // Helper for swatch + ColorPicker flyout button
+        Button MakeColorSwatch(string label, Func<uint> getter, Action<uint> setter)
+        {
+            var rect = new Border
+            {
+                Width = 22, Height = 16, CornerRadius = new CornerRadius(3),
+                BorderBrush = new SolidColorBrush(ColorHelper.FromArgb(120, 160, 160, 160)),
+                BorderThickness = new Thickness(1),
+                Background = new SolidColorBrush(SubtitleSettings.ToColor(getter()))
+            };
+            var inner = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+            inner.Children.Add(rect);
+            inner.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center });
+            var btn = new Button { Content = inner, Padding = new Thickness(8, 4, 10, 4) };
+            var picker = new ColorPicker
+            {
+                IsAlphaEnabled = false,
+                IsMoreButtonVisible = true,
+                Color = SubtitleSettings.ToColor(getter())
+            };
+            picker.ColorChanged += (_, args) =>
+            {
+                setter(SubtitleSettings.FromColor(args.NewColor));
+                rect.Background = new SolidColorBrush(args.NewColor);
+                RefreshPreview();
+            };
+            btn.Flyout = new Flyout { Content = picker };
+            return btn;
+        }
+
+        // --- Section: General & Language ---
+        root.Children.Add(new TextBlock { Text = "On Screen Display & Language", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+        var enableSwitch = new ToggleSwitch { Header = "Enable subtitles", IsOn = draft.Enabled };
+        var autoSwitch = new ToggleSwitch { Header = "Auto-detect subtitle files", IsOn = draft.AutoDetectFiles };
+        var togglesRow = new Grid { ColumnSpacing = 12 };
+        togglesRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        togglesRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        Grid.SetColumn(enableSwitch, 0); Grid.SetColumn(autoSwitch, 1);
+        togglesRow.Children.Add(enableSwitch); togglesRow.Children.Add(autoSwitch);
+        root.Children.Add(togglesRow);
+
+        var langBox = new TextBox { Header = "Preferred subtitle language", PlaceholderText = "e.g. en,eng,te,hi", Text = draft.PreferredLanguage };
+        var encOptions = new[]
+        {
+            ("Default (Auto)", ""), ("UTF-8", "UTF-8"), ("System default", "system"),
+            ("Western European (Windows-1252)", "Windows-1252"), ("Western European (ISO-8859-1)", "ISO-8859-1"),
+            ("Eastern European (ISO-8859-2)", "ISO-8859-2"), ("Central European (Windows-1250)", "Windows-1250"),
+            ("Cyrillic (Windows-1251)", "Windows-1251"), ("Arabic (Windows-1256)", "Windows-1256"),
+            ("Japanese (Shift_JIS)", "Shift_JIS"), ("Korean (EUC-KR)", "EUC-KR"),
+            ("Chinese Simplified (GB18030)", "GB18030"), ("Chinese Traditional (BIG5)", "BIG5")
+        };
+        var encCombo = new ComboBox { Header = "Default encoding", HorizontalAlignment = HorizontalAlignment.Stretch };
+        int encIdx = 0;
+        for (int i = 0; i < encOptions.Length; i++)
+        {
+            encCombo.Items.Add(encOptions[i].Item1);
+            if (string.Equals(encOptions[i].Item2, draft.Encoding, StringComparison.OrdinalIgnoreCase)) encIdx = i;
+        }
+        encCombo.SelectedIndex = encIdx;
+        var langGrid = new Grid { ColumnSpacing = 12 };
+        langGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        langGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.2, GridUnitType.Star) });
+        Grid.SetColumn(langBox, 0); Grid.SetColumn(encCombo, 1);
+        langGrid.Children.Add(langBox); langGrid.Children.Add(encCombo);
+        root.Children.Add(langGrid);
+
+        // --- Section: Font & Size ---
+        root.Children.Add(new TextBlock { Text = "Font & Size", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Margin = new Thickness(0, 6, 0, 0) });
+        var fontCombo = new ComboBox { Header = "Font family", HorizontalAlignment = HorizontalAlignment.Stretch };
+        var fonts = SubtitleSettings.GetInstalledFontFamilies();
+        foreach (string f in fonts) fontCombo.Items.Add(f);
+        int fontSel = fonts.FindIndex(f => f.Equals(draft.FontFamily, StringComparison.OrdinalIgnoreCase));
+        fontCombo.SelectedIndex = fontSel >= 0 ? fontSel : 0;
+
+        var sizeOptions = new[] { ("Auto", 0), ("Smaller", 20), ("Small", 18), ("Normal", 16), ("Large", 12), ("Larger", 6) };
+        var sizeCombo = new ComboBox { Header = "Font size", HorizontalAlignment = HorizontalAlignment.Stretch };
+        int sizeIdx = 0;
+        for (int i = 0; i < sizeOptions.Length; i++)
+        {
+            sizeCombo.Items.Add(sizeOptions[i].Item1);
+            if (sizeOptions[i].Item2 == draft.RelFontSize) sizeIdx = i;
+        }
+        sizeCombo.SelectedIndex = sizeIdx;
+
+        var fontGrid = new Grid { ColumnSpacing = 12 };
+        fontGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.4, GridUnitType.Star) });
+        fontGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        Grid.SetColumn(fontCombo, 0); Grid.SetColumn(sizeCombo, 1);
+        fontGrid.Children.Add(fontCombo); fontGrid.Children.Add(sizeCombo);
+        root.Children.Add(fontGrid);
+
+        var scaleSlider = new Slider { Header = $"Text scale: {draft.TextScale}%", Minimum = 50, Maximum = 300, StepFrequency = 5, Value = draft.TextScale };
+        var boldCheck = new CheckBox { Content = "Bold", IsChecked = draft.Bold, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, 4) };
+        var scaleGrid = new Grid { ColumnSpacing = 12 };
+        scaleGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        scaleGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(scaleSlider, 0); Grid.SetColumn(boldCheck, 1);
+        scaleGrid.Children.Add(scaleSlider); scaleGrid.Children.Add(boldCheck);
+        root.Children.Add(scaleGrid);
+
+        // --- Section: Effects (Color, Outline, Shadow, Background) ---
+        root.Children.Add(new TextBlock { Text = "Subtitle Effects", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Margin = new Thickness(0, 6, 0, 0) });
+
+        var fontColorBtn = MakeColorSwatch("Font color", () => draft.FontColor, c => draft.FontColor = c);
+        var fontOpSlider = new Slider { Header = $"Font opacity: {draft.FontOpacity}", Minimum = 0, Maximum = 255, Value = draft.FontOpacity };
+        var fColorRow = new Grid { ColumnSpacing = 12 };
+        fColorRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        fColorRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        fontColorBtn.VerticalAlignment = VerticalAlignment.Bottom;
+        Grid.SetColumn(fontColorBtn, 0); Grid.SetColumn(fontOpSlider, 1);
+        fColorRow.Children.Add(fontColorBtn); fColorRow.Children.Add(fontOpSlider);
+        root.Children.Add(fColorRow);
+
+        var outlineOptions = new[] { ("None", 0), ("Thin", 2), ("Normal", 4), ("Thick", 6) };
+        var outlineCombo = new ComboBox { Header = "Outline thickness", Width = 140 };
+        int outIdx = 2;
+        for (int i = 0; i < outlineOptions.Length; i++)
+        {
+            outlineCombo.Items.Add(outlineOptions[i].Item1);
+            if (outlineOptions[i].Item2 == draft.OutlineThickness) outIdx = i;
+        }
+        outlineCombo.SelectedIndex = outIdx;
+        var outColorBtn = MakeColorSwatch("Outline color", () => draft.OutlineColor, c => draft.OutlineColor = c);
+        outColorBtn.VerticalAlignment = VerticalAlignment.Bottom;
+        var outOpSlider = new Slider { Header = $"Outline opacity: {draft.OutlineOpacity}", Minimum = 0, Maximum = 255, Value = draft.OutlineOpacity };
+        var outlineRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
+        outlineRow.Children.Add(outlineCombo);
+        outlineRow.Children.Add(outColorBtn);
+        root.Children.Add(outlineRow);
+        root.Children.Add(outOpSlider);
+
+        var shadowCheck = new CheckBox { Content = "Add a shadow", IsChecked = draft.ShadowEnabled, VerticalAlignment = VerticalAlignment.Bottom };
+        var shadowColorBtn = MakeColorSwatch("Shadow color", () => draft.ShadowColor, c => draft.ShadowColor = c);
+        var shadowOpSlider = new Slider { Header = $"Shadow opacity: {draft.ShadowOpacity}", Minimum = 0, Maximum = 255, Value = draft.ShadowOpacity };
+        var shadowRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
+        shadowRow.Children.Add(shadowCheck);
+        shadowRow.Children.Add(shadowColorBtn);
+        root.Children.Add(shadowRow);
+        root.Children.Add(shadowOpSlider);
+
+        var bgCheck = new CheckBox { Content = "Add a background", IsChecked = draft.BackgroundEnabled, VerticalAlignment = VerticalAlignment.Bottom };
+        var bgColorBtn = MakeColorSwatch("Background color", () => draft.BackgroundColor, c => draft.BackgroundColor = c);
+        var bgOpSlider = new Slider { Header = $"Background opacity: {draft.BackgroundOpacity}", Minimum = 0, Maximum = 255, Value = draft.BackgroundOpacity };
+        var bgRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
+        bgRow.Children.Add(bgCheck);
+        bgRow.Children.Add(bgColorBtn);
+        root.Children.Add(bgRow);
+        root.Children.Add(bgOpSlider);
+
+        // --- Section: Position ---
+        var marginBox = new NumberBox
+        {
+            Header = "Force subtitle position (px, positive = higher)",
+            Minimum = -200, Maximum = 400, Value = draft.MarginPx,
+            SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline,
+            Width = 220, HorizontalAlignment = HorizontalAlignment.Left
+        };
+        root.Children.Add(marginBox);
+
+        root.Children.Add(new TextBlock
+        {
+            Text = "Applies instantly (briefly reloads playback at the current time). Note: .ass/.ssa subtitles keep their embedded styling.",
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 11.5,
+            Opacity = 0.72
+        });
+
+        // Wire live preview updates
+        enableSwitch.Toggled += (_, _) => { draft.Enabled = enableSwitch.IsOn; RefreshPreview(); };
+        fontCombo.SelectionChanged += (_, _) => { if (fontCombo.SelectedItem is string f) { draft.FontFamily = f; RefreshPreview(); } };
+        sizeCombo.SelectionChanged += (_, _) => { if (sizeCombo.SelectedIndex >= 0) { draft.RelFontSize = sizeOptions[sizeCombo.SelectedIndex].Item2; RefreshPreview(); } };
+        scaleSlider.ValueChanged += (_, a) => { draft.TextScale = (int)Math.Round(a.NewValue); scaleSlider.Header = $"Text scale: {draft.TextScale}%"; RefreshPreview(); };
+        boldCheck.Checked += (_, _) => { draft.Bold = true; RefreshPreview(); };
+        boldCheck.Unchecked += (_, _) => { draft.Bold = false; RefreshPreview(); };
+        fontOpSlider.ValueChanged += (_, a) => { draft.FontOpacity = (int)Math.Round(a.NewValue); fontOpSlider.Header = $"Font opacity: {draft.FontOpacity}"; RefreshPreview(); };
+        outlineCombo.SelectionChanged += (_, _) => { if (outlineCombo.SelectedIndex >= 0) draft.OutlineThickness = outlineOptions[outlineCombo.SelectedIndex].Item2; };
+        outOpSlider.ValueChanged += (_, a) => { draft.OutlineOpacity = (int)Math.Round(a.NewValue); outOpSlider.Header = $"Outline opacity: {draft.OutlineOpacity}"; };
+        shadowCheck.Checked += (_, _) => draft.ShadowEnabled = true;
+        shadowCheck.Unchecked += (_, _) => draft.ShadowEnabled = false;
+        shadowOpSlider.ValueChanged += (_, a) => { draft.ShadowOpacity = (int)Math.Round(a.NewValue); shadowOpSlider.Header = $"Shadow opacity: {draft.ShadowOpacity}"; };
+        bgCheck.Checked += (_, _) => { draft.BackgroundEnabled = true; RefreshPreview(); };
+        bgCheck.Unchecked += (_, _) => { draft.BackgroundEnabled = false; RefreshPreview(); };
+        bgOpSlider.ValueChanged += (_, a) => { draft.BackgroundOpacity = (int)Math.Round(a.NewValue); bgOpSlider.Header = $"Background opacity: {draft.BackgroundOpacity}"; RefreshPreview(); };
+        RefreshPreview();
+
+        var scroller = new ScrollViewer { Content = root, MaxHeight = 520, Padding = new Thickness(0, 0, 12, 0) };
+
+        _isDialogOpen = true;
+        SetCursorHidden(false);
+        _fsHideTimer.Stop();
+        ContentDialogResult res;
+        try
+        {
+            var dlg = new ContentDialog
+            {
+                Title = "Subtitles / OSD Preferences",
+                Content = scroller,
+                PrimaryButtonText = "Apply",
+                SecondaryButtonText = "Reset Defaults",
+                CloseButtonText = "Cancel",
+                DefaultButton = ContentDialogButton.Primary,
+                XamlRoot = RootGrid.XamlRoot
+            };
+            res = await dlg.ShowAsync();
+        }
+        finally { _isDialogOpen = false; }
+
+        if (res == ContentDialogResult.Secondary)
+        {
+            var defaults = new SubtitleSettings();
+            CopySubtitleSettings(defaults, _subSettings);
+            SaveSettings();
+            ReloadLibVlcWithSubtitleSettings();
+        }
+        else if (res == ContentDialogResult.Primary)
+        {
+            draft.AutoDetectFiles = autoSwitch.IsOn;
+            draft.PreferredLanguage = langBox.Text?.Trim() ?? "";
+            draft.Encoding = encCombo.SelectedIndex >= 0 ? encOptions[encCombo.SelectedIndex].Item2 : "";
+            draft.MarginPx = double.IsNaN(marginBox.Value) ? 0 : (int)Math.Round(marginBox.Value);
+            CopySubtitleSettings(draft, _subSettings);
+            SaveSettings();
+            ReloadLibVlcWithSubtitleSettings();
+        }
+    }
+
+    private static void CopySubtitleSettings(SubtitleSettings src, SubtitleSettings dst)
+    {
+        dst.Enabled = src.Enabled;
+        dst.AutoDetectFiles = src.AutoDetectFiles;
+        dst.PreferredLanguage = src.PreferredLanguage;
+        dst.Encoding = src.Encoding;
+        dst.FontFamily = src.FontFamily;
+        dst.RelFontSize = src.RelFontSize;
+        dst.TextScale = src.TextScale;
+        dst.Bold = src.Bold;
+        dst.FontColor = src.FontColor;
+        dst.FontOpacity = src.FontOpacity;
+        dst.OutlineThickness = src.OutlineThickness;
+        dst.OutlineColor = src.OutlineColor;
+        dst.OutlineOpacity = src.OutlineOpacity;
+        dst.ShadowEnabled = src.ShadowEnabled;
+        dst.ShadowColor = src.ShadowColor;
+        dst.ShadowOpacity = src.ShadowOpacity;
+        dst.BackgroundEnabled = src.BackgroundEnabled;
+        dst.BackgroundColor = src.BackgroundColor;
+        dst.BackgroundOpacity = src.BackgroundOpacity;
+        dst.MarginPx = src.MarginPx;
     }
 
     private void SetDense(bool dense, bool showOsd, bool save = true)
     {
         _isDense = dense;
-        MenuDense.IsChecked = dense;
+        DenseTickIcon.Opacity = dense ? 1 : 0;
 
         if (!_isFullscreen)
             TitleBarRow.Height = new GridLength(dense ? 30 : 36);
@@ -1869,6 +3110,17 @@ public sealed partial class MainWindow : Window
         // Transport bar
         ControlBar.Padding = dense ? new Thickness(10, 3, 10, 5) : new Thickness(16, 8, 16, 10);
         ControlBarContent.Spacing = dense ? 2 : 6;
+        AdvancedControlsRow.Spacing = dense ? 4 : 6;
+        foreach (var ctrl in new Control[] { AdvRecordBtn, AdvSnapshotBtn, AdvABLoopBtn, AdvFrameStepBtn })
+        {
+            ctrl.Height = dense ? 24 : 28;
+            ctrl.Padding = dense ? new Thickness(6, 0, 6, 0) : new Thickness(8, 0, 8, 0);
+        }
+        StatusBarRow.Padding = dense ? new Thickness(2, 3, 2, 0) : new Thickness(2, 5, 2, 0);
+        double statusFont = dense ? 10.5 : 11.5;
+        StatusBarTitle.FontSize = statusFont;
+        StatusBarSpeed.FontSize = statusFont;
+        StatusBarTime.FontSize = statusFont;
         SeekRowGrid.ColumnSpacing = dense ? 6 : 10;
         SeekSlider.Margin = dense ? new Thickness(0, -4, 0, -4) : new Thickness(0);
         ElapsedText.FontSize = dense ? 11 : 12;
@@ -1915,8 +3167,13 @@ public sealed partial class MainWindow : Window
         VolumePercentText.Width = dense ? 34 : 38;
         VolumePercentText.FontSize = dense ? 11 : 12;
 
-        // Playlist pane
-        PlaylistSplitView.OpenPaneLength = dense ? 265 : 330;
+        // Playlist pane (floating GPU-composited card)
+        PlaylistPaneBorder.Width = dense ? 268 : 326;
+        ApplyPlaylistCardMargin();
+        PlaylistPaneBorder.CornerRadius = new CornerRadius(dense ? 10 : 12);
+        PlaylistPaneBorder.Translation = new Vector3(_isPlaylistOpen ? 0f : (float)(PlaylistPaneBorder.Width + 24), 0f, dense ? 12f : 16f);
+        if (_isPlaylistOpen)
+            OsdBadge.Translation = new Vector3(-(float)(PlaylistPaneBorder.Width + 12), 0f, 0f);
         PlaylistPaneBorder.Padding = dense ? new Thickness(8, 6, 8, 8) : new Thickness(12, 10, 12, 12);
         PlaylistPaneGrid.RowSpacing = dense ? 4 : 8;
         PlaylistHeaderText.FontSize = dense ? 15 : 20;
@@ -1942,17 +3199,22 @@ public sealed partial class MainWindow : Window
 
         if (_isFullscreen)
         {
-            ControlBar.MaxWidth = dense ? 780 : 960;
             ControlBar.Margin = dense ? new Thickness(16, 0, 16, 14) : new Thickness(24, 0, 24, 24);
             ControlBar.CornerRadius = new CornerRadius(dense ? 10 : 14);
+            UpdateFullscreenBarLayout();
         }
 
         if (save) SaveSettings();
         if (showOsd) ShowOsd(dense ? "Spacing: Dense" : "Spacing: Standard");
     }
-    private void ToggleAlwaysOnTop_Click(object sender, RoutedEventArgs e)
+    private void ToggleAlwaysOnTop_Click(object sender, RoutedEventArgs e) => SetAlwaysOnTop(!_isAlwaysOnTop);
+
+    private void SetAlwaysOnTop(bool enable)
     {
-        if (_overlappedPresenter != null) _overlappedPresenter.IsAlwaysOnTop = MenuAlwaysOnTop.IsChecked;
+        _isAlwaysOnTop = enable;
+        AlwaysOnTopTickIcon.Opacity = enable ? 1 : 0;
+        if (_overlappedPresenter != null) _overlappedPresenter.IsAlwaysOnTop = enable;
+        ShowOsd(enable ? "Always on Top: On" : "Always on Top: Off");
     }
 
     // ==================== DYNAMIC MENUS ====================
@@ -1960,10 +3222,13 @@ public sealed partial class MainWindow : Window
     {
         if (_mediaPlayer == null) return;
 
-        PopulateTrackSub(AudioTrackMenu, _mediaPlayer.AudioTrackDescription, _mediaPlayer.AudioTrack, "AudioTrack", "No audio tracks", id => _mediaPlayer.SetAudioTrack(id));
+        PopulateTrackSub(AudioTrackMenu, _mediaPlayer.AudioTrackDescription, _mediaPlayer.AudioTrack, "AudioTrack", "No audio tracks", id => { _mediaPlayer.SetAudioTrack(id); RefreshStereoModeMenu(); });
+        AudioTrackMenu.IsEnabled = _mediaPlayer.Media != null && _currentItem != null && _mediaPlayer.AudioTrackDescription.Length > 0;
+        RefreshStereoModeMenu();
         PopulateTrackSub(VideoTrackMenu, _mediaPlayer.VideoTrackDescription, _mediaPlayer.VideoTrack, "VideoTrack", "No video tracks", id => _mediaPlayer.SetVideoTrack(id));
         PopulateTrackSub(SubTrackMenu, _mediaPlayer.SpuDescription, _mediaPlayer.Spu, "SubTrack", "No subtitles", id => _mediaPlayer.SetSpu(id));
         RefreshTitleChapterMenus();
+        UpdatePlaybackMenuStates();
     }
 
     private static void PopulateTrackSub(MenuFlyoutSubItem menu, TrackDescription[] tracks, int activeId, string group, string emptyLabel, Action<int> onSelect)
@@ -1976,9 +3241,14 @@ public sealed partial class MainWindow : Window
         }
         foreach (var tr in tracks)
         {
-            var mi = new RadioMenuFlyoutItem { GroupName = group, Text = tr.Name, IsChecked = tr.Id == activeId };
+            var mi = new ToggleMenuFlyoutItem { Text = tr.Name, IsChecked = tr.Id == activeId };
             int id = tr.Id;
-            mi.Click += (_, _) => onSelect(id);
+            mi.Click += (_, _) =>
+            {
+                foreach (var item in menu.Items)
+                    if (item is ToggleMenuFlyoutItem t) t.IsChecked = ReferenceEquals(t, mi);
+                onSelect(id);
+            };
             menu.Items.Add(mi);
         }
     }
@@ -1989,6 +3259,7 @@ public sealed partial class MainWindow : Window
 
         TitleMenu.Items.Clear();
         var titles = _mediaPlayer.TitleDescription;
+        TitleMenu.IsEnabled = titles.Length > 0;
         if (titles.Length == 0)
             TitleMenu.Items.Add(new MenuFlyoutItem { Text = "No titles", IsEnabled = false });
         else
@@ -1997,8 +3268,14 @@ public sealed partial class MainWindow : Window
             {
                 int idx = i;
                 string name = string.IsNullOrWhiteSpace(titles[i].Name) ? $"Title {i + 1}" : titles[i].Name;
-                var mi = new RadioMenuFlyoutItem { GroupName = "Title", Text = name, IsChecked = _mediaPlayer.Title == i };
-                mi.Click += (_, _) => { _mediaPlayer.Title = idx; ShowOsd(name); };
+                var mi = new ToggleMenuFlyoutItem { Text = name, IsChecked = _mediaPlayer.Title == i };
+                mi.Click += (_, _) =>
+                {
+                    foreach (var item in TitleMenu.Items)
+                        if (item is ToggleMenuFlyoutItem t) t.IsChecked = ReferenceEquals(t, mi);
+                    _mediaPlayer.Title = idx;
+                    ShowOsd(name);
+                };
                 TitleMenu.Items.Add(mi);
             }
         }
@@ -2006,6 +3283,7 @@ public sealed partial class MainWindow : Window
         ChapterMenu.Items.Clear();
         int titleIdx = _mediaPlayer.Title >= 0 ? _mediaPlayer.Title : 0;
         var chapters = _mediaPlayer.ChapterCount > 0 ? _mediaPlayer.ChapterDescription(titleIdx) : Array.Empty<TrackDescription>();
+        ChapterMenu.IsEnabled = chapters.Length > 0;
         if (chapters.Length == 0)
             ChapterMenu.Items.Add(new MenuFlyoutItem { Text = "No chapters", IsEnabled = false });
         else
@@ -2014,8 +3292,14 @@ public sealed partial class MainWindow : Window
             {
                 int idx = i;
                 string name = string.IsNullOrWhiteSpace(chapters[i].Name) ? $"Chapter {i + 1}" : chapters[i].Name;
-                var mi = new RadioMenuFlyoutItem { GroupName = "Chapter", Text = name, IsChecked = _mediaPlayer.Chapter == i };
-                mi.Click += (_, _) => { _mediaPlayer.Chapter = idx; ShowOsd(name); };
+                var mi = new ToggleMenuFlyoutItem { Text = name, IsChecked = _mediaPlayer.Chapter == i };
+                mi.Click += (_, _) =>
+                {
+                    foreach (var item in ChapterMenu.Items)
+                        if (item is ToggleMenuFlyoutItem t) t.IsChecked = ReferenceEquals(t, mi);
+                    _mediaPlayer.Chapter = idx;
+                    ShowOsd(name);
+                };
                 ChapterMenu.Items.Add(mi);
             }
         }
@@ -2028,18 +3312,26 @@ public sealed partial class MainWindow : Window
         try
         {
             var devices = _mediaPlayer.AudioOutputDeviceEnum;
-            string? current = _mediaPlayer.OutputDevice;
+            string current = _selectedAudioDeviceId;
             if (devices == null || devices.Length == 0)
             {
                 AudioDeviceMenu.Items.Add(new MenuFlyoutItem { Text = "Default", IsEnabled = false });
                 return;
             }
+            if (!devices.Any(d => (d.DeviceIdentifier ?? "") == current))
+                current = "";
             foreach (var dev in devices)
             {
-                string devId = dev.DeviceIdentifier;
-                string desc = string.IsNullOrWhiteSpace(dev.Description) ? devId : dev.Description;
-                var mi = new RadioMenuFlyoutItem { GroupName = "AudioDevice", Text = desc, IsChecked = devId == current };
-                mi.Click += (_, _) => { _mediaPlayer.SetOutputDevice(devId); ShowOsd($"Audio: {desc}"); };
+                string devId = dev.DeviceIdentifier ?? "";
+                string desc = string.IsNullOrWhiteSpace(dev.Description) ? (devId == "" ? "Default" : devId) : dev.Description;
+                var mi = new ToggleMenuFlyoutItem { Text = desc, IsChecked = devId == current };
+                mi.Click += (_, _) =>
+                {
+                    _selectedAudioDeviceId = devId;
+                    _mediaPlayer.SetOutputDevice(devId);
+                    ShowOsd($"Audio: {desc}");
+                    RefreshAudioDeviceMenu();
+                };
                 AudioDeviceMenu.Items.Add(mi);
             }
         }
@@ -2193,6 +3485,40 @@ public sealed partial class MainWindow : Window
         await ShowDialogAsync("Track Synchronization", panel, null, "Close");
     }
 
+    private void QuitAtEnd_Click(object sender, RoutedEventArgs e)
+    {
+        _quitAtEnd = !_quitAtEnd;
+        QuitAtEndIcon.Opacity = _quitAtEnd ? 1 : 0;
+        ShowOsd(_quitAtEnd ? "Quit at end of playlist: On" : "Quit at end of playlist: Off");
+    }
+
+    private async void OpenClipboard_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var data = Clipboard.GetContent();
+            if (data.Contains(StandardDataFormats.Text))
+            {
+                string raw = (await data.GetTextAsync()).Trim().Trim('"');
+                if (string.IsNullOrWhiteSpace(raw))
+                {
+                    ShowOsd("Clipboard is empty");
+                    return;
+                }
+                if (File.Exists(raw) || Uri.TryCreate(raw, UriKind.Absolute, out _))
+                {
+                    AddSourcesAndPlay(new[] { raw }, playFirst: true);
+                    return;
+                }
+            }
+            ShowOsd("No valid path or URL in clipboard");
+        }
+        catch
+        {
+            ShowOsd("Could not read clipboard");
+        }
+    }
+
     private async void MediaInfo_Click(object sender, RoutedEventArgs e)
     {
         string info;
@@ -2223,6 +3549,82 @@ public sealed partial class MainWindow : Window
         await ShowDialogAsync("Media Information", new TextBlock { Text = info, TextWrapping = TextWrapping.Wrap, MaxWidth = 440 }, null, "Close");
     }
 
+    private async void CodecInfo_Click(object sender, RoutedEventArgs e)
+    {
+        string info;
+        if (_mediaPlayer?.Media?.Tracks == null || _mediaPlayer.Media.Tracks.Length == 0)
+            info = "No codec information available.";
+        else
+        {
+            var sb = new System.Text.StringBuilder();
+            int idx = 0;
+            foreach (var tr in _mediaPlayer.Media.Tracks)
+            {
+                string codec = DecodeFourCc(tr.Codec);
+                sb.AppendLine($"Stream {idx++}");
+                sb.AppendLine($"  Type:     {tr.TrackType}");
+                sb.AppendLine($"  Codec:    {codec}");
+                if (!string.IsNullOrWhiteSpace(tr.Language)) sb.AppendLine($"  Language: {tr.Language}");
+                if (!string.IsNullOrWhiteSpace(tr.Description)) sb.AppendLine($"  Details:  {tr.Description}");
+                if (tr.Bitrate > 0) sb.AppendLine($"  Bitrate:  {tr.Bitrate / 1000} kb/s");
+                if (tr.TrackType == TrackType.Video)
+                {
+                    sb.AppendLine($"  Size:     {tr.Data.Video.Width}×{tr.Data.Video.Height}");
+                    if (tr.Data.Video.FrameRateDen > 0 && tr.Data.Video.FrameRateNum > 0)
+                        sb.AppendLine($"  FPS:      {(double)tr.Data.Video.FrameRateNum / tr.Data.Video.FrameRateDen:0.###}");
+                }
+                else if (tr.TrackType == TrackType.Audio)
+                {
+                    sb.AppendLine($"  Channels: {tr.Data.Audio.Channels}");
+                    sb.AppendLine($"  Rate:     {tr.Data.Audio.Rate} Hz");
+                }
+                sb.AppendLine();
+            }
+            info = sb.ToString().TrimEnd();
+        }
+        var scroll = new ScrollViewer
+        {
+            MaxHeight = 380,
+            Content = new TextBlock { Text = info, FontFamily = new FontFamily("Consolas"), FontSize = 12, TextWrapping = TextWrapping.Wrap, MaxWidth = 440, IsTextSelectionEnabled = true }
+        };
+        await ShowDialogAsync("Codec Information", scroll, null, "Close");
+    }
+
+    private async void Messages_Click(object sender, RoutedEventArgs e)
+    {
+        var box = new TextBox
+        {
+            IsReadOnly = true,
+            AcceptsReturn = true,
+            TextWrapping = TextWrapping.NoWrap,
+            FontFamily = new FontFamily("Consolas"),
+            FontSize = 11.5,
+            Height = 300,
+            Width = 500
+        };
+        ScrollViewer.SetHorizontalScrollBarVisibility(box, ScrollBarVisibility.Auto);
+        ScrollViewer.SetVerticalScrollBarVisibility(box, ScrollBarVisibility.Auto);
+
+        string LoadText()
+        {
+            lock (_sessionLogs)
+                return _sessionLogs.Count > 0 ? string.Join("\r\n", _sessionLogs) : "No messages logged in this session.";
+        }
+        box.Text = LoadText();
+
+        var clearBtn = new Button { Content = "Clear" };
+        clearBtn.Click += (_, _) =>
+        {
+            lock (_sessionLogs) _sessionLogs.Clear();
+            box.Text = LoadText();
+        };
+
+        var panel = new StackPanel { Spacing = 8 };
+        panel.Children.Add(box);
+        panel.Children.Add(clearBtn);
+        await ShowDialogAsync("Messages", panel, null, "Close");
+    }
+
     private static string DecodeFourCc(uint codec)
     {
         if (codec == 0) return "unknown";
@@ -2245,7 +3647,7 @@ public sealed partial class MainWindow : Window
             "P / N               Previous / Next\n" +
             "E                   Next Frame\n" +
             "T                   Show Time OSD\n" +
-            "Shift+Left / Right  Seek −3s / +3s\n" +
+            "Shift+Left / Right  Seek −5s / +5s\n" +
             "Left / Right        Seek −10s / +10s\n" +
             "Ctrl+Left / Right   Seek −1m / +1m\n" +
             "Ctrl+T              Go to Specific Time\n" +
@@ -2272,6 +3674,50 @@ public sealed partial class MainWindow : Window
         await ShowDialogAsync("Keyboard Shortcuts", new TextBlock { Text = text, FontFamily = new FontFamily("Consolas"), FontSize = 12.2 }, null, "Close");
     }
 
+    private async void Help_Click(object sender, RoutedEventArgs e)
+    {
+        var panel = new StackPanel { Spacing = 10, MaxWidth = 440 };
+        panel.Children.Add(new TextBlock
+        {
+            Text = "VLC WinUI Quick Guide",
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            FontSize = 15
+        });
+        panel.Children.Add(new TextBlock
+        {
+            Text = "• Open media: Drag & drop files/folders onto the window, press Ctrl+O, Ctrl+V (clipboard URL/path), or Ctrl+N (network stream).\n" +
+                   "• Playback & Playlist: Press Ctrl+L to toggle the floating playlist. Use Space to play/pause, scroll on the seek bar (±5s) or volume (±5%, up to 200%), and click total time to toggle remaining time.\n" +
+                   "• Video & Audio: Right-click anywhere on the video for the context menu. Toggle View → Dense Interface, Advanced Controls, Status Bar, or Always on top.\n" +
+                   "• Subtitles: Drag in .srt files or open Subtitle → Add Subtitle File..., customize style under Tools → Preferences (Ctrl+P), or search online via View → VLsub.",
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 12.5
+        });
+        panel.Children.Add(new HyperlinkButton
+        {
+            Content = "Official VLC Documentation",
+            NavigateUri = new Uri("https://docs.videolan.me/vlc-user/desktop/3.0/en/index.html")
+        });
+        await ShowDialogAsync("Help", panel, null, "Close");
+    }
+
+    private async void CheckUpdates_Click(object sender, RoutedEventArgs e)
+    {
+        var ver = typeof(MainWindow).Assembly.GetName().Version;
+        string verText = ver != null ? $"{ver.Major}.{ver.Minor}.{ver.Build}" : "1.0.1";
+        var panel = new StackPanel { Spacing = 8, MaxWidth = 400 };
+        panel.Children.Add(new TextBlock
+        {
+            Text = $"Current version: VLC WinUI {verText} (LibVLC 3.0.24).\n\nBecause this GitHub repository is private, check releases directly in your browser:",
+            TextWrapping = TextWrapping.Wrap
+        });
+        panel.Children.Add(new HyperlinkButton
+        {
+            Content = "Open GitHub Releases",
+            NavigateUri = new Uri("https://github.com/rahulp73/vlc-winui/releases")
+        });
+        await ShowDialogAsync("Check for Updates", panel, null, "Close");
+    }
+
     private async void About_Click(object sender, RoutedEventArgs e)
     {
         await ShowDialogAsync("About VLC WinUI", new TextBlock
@@ -2292,8 +3738,14 @@ public sealed partial class MainWindow : Window
         bool shift = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
         bool alt   = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Menu).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
 
-        // Let Ctrl+... MenuBar accelerators handle themselves cleanly
-        if (ctrl && e.Key is not (VirtualKey.Left or VirtualKey.Right)) return;
+        // Let Ctrl+... MenuBar accelerators handle themselves cleanly (except Left/Right seek & V clipboard open)
+        if (ctrl && e.Key is not (VirtualKey.Left or VirtualKey.Right or VirtualKey.V)) return;
+        if (ctrl && e.Key == VirtualKey.V && !shift && !alt)
+        {
+            OpenClipboard_Click(sender, e);
+            e.Handled = true;
+            return;
+        }
 
         switch (e.Key)
         {
@@ -2325,10 +3777,10 @@ public sealed partial class MainWindow : Window
             case VirtualKey.F when !shift && !alt: SetFullscreen(!_isFullscreen); e.Handled = true; break;
             case VirtualKey.Escape when _isFullscreen && !ctrl && !alt: SetFullscreen(false); e.Handled = true; break;
             case VirtualKey.Right:
-                SeekRelative(ctrl && alt ? 300_000 : (ctrl ? 60_000 : (shift ? 3_000 : 10_000)));
+                SeekRelative(ctrl && alt ? 300_000 : (ctrl ? 60_000 : (shift ? 5_000 : 10_000)));
                 e.Handled = true; break;
             case VirtualKey.Left:
-                SeekRelative(ctrl && alt ? -300_000 : (ctrl ? -60_000 : (shift ? -3_000 : -10_000)));
+                SeekRelative(ctrl && alt ? -300_000 : (ctrl ? -60_000 : (shift ? -5_000 : -10_000)));
                 e.Handled = true; break;
             case VirtualKey.Up: AdjustVolume(5); e.Handled = true; break;
             case VirtualKey.Down: AdjustVolume(-5); e.Handled = true; break;
@@ -2369,6 +3821,7 @@ public sealed partial class MainWindow : Window
         _fsHideTimer.Stop();
         _osdHideTimer.Stop();
         _dwmTransitionRestoreTimer.Stop();
+        StopRendererDiscovery();
         _mediaPlayer?.Stop();
         VideoView.MediaPlayer = null;
         _equalizer?.Dispose();

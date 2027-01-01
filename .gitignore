@@ -20,6 +20,7 @@ tools/*.nupkg
 # Portable runtime user data & logs
 recent.txt
 settings.txt
+subtitles/
 *.log
 *.bak
 

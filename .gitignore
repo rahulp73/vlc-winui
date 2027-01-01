@@ -19,6 +19,7 @@ tools/*.nupkg
 
 # Portable runtime user data & logs
 recent.txt
+resume.txt
 settings.txt
 subtitles/
 *.log

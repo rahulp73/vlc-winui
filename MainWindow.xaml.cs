@@ -78,6 +78,12 @@ public sealed partial class MainWindow : Window
     private readonly ObservableCollection<PlaylistItem> _allItems = new();
     private readonly ObservableCollection<PlaylistItem> _visibleItems = new();
     private readonly List<string> _recentMedia = new();
+    private readonly Dictionary<string, (long TimeMs, long LengthMs)> _resumePositions = new(StringComparer.OrdinalIgnoreCase);
+    private string? _pendingResumeSource;
+    private long _pendingResumeMs;
+    private long _lastResumeSaveAt;
+    private readonly DispatcherTimer _resumeHideTimer;
+    private string ResumeFilePath => Path.Combine(AppContext.BaseDirectory, "resume.txt");
     private readonly List<string> _loadedExternalSubUris = new();
     private readonly SubtitleSettings _subSettings = new();
     private readonly OpenSubtitlesSettings _osSettings = new();
@@ -216,6 +222,7 @@ public sealed partial class MainWindow : Window
         playlistShadow.Receivers.Add(VideoHost);
         PlaylistPaneBorder.Shadow = playlistShadow;
         LoadRecentMedia();
+        LoadResumePositions();
         LoadSettings();
         BuildEqualizerUi();
 
@@ -246,6 +253,9 @@ public sealed partial class MainWindow : Window
             OsdBadge.Opacity = 0;
             _osdHideTimer.Stop();
         };
+
+        _resumeHideTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(8) };
+        _resumeHideTimer.Tick += (_, _) => HideResumeBanner();
 
         // Use PreviewKeyDown so A/C/V/B/Z/G/H/J/K/Space/Arrows intercept before Buttons/Sliders double-handle them;
         // attach RightTapped with handledEventsToo=true so SwapChainPanel never swallows right-clicks.
@@ -776,6 +786,12 @@ public sealed partial class MainWindow : Window
     private void OnEndReached()
     {
         if (_isDisposed) return;
+        if (_currentItem != null)
+        {
+            _resumePositions.Remove(_currentItem.Source);
+            SaveResumePositions();
+        }
+        HideResumeBanner();
         if (_loopMode == LoopMode.One && _currentItem != null)
         {
             PlayItem(_currentItem);
@@ -808,10 +824,16 @@ public sealed partial class MainWindow : Window
         }
 
         if (_isSeeking) return;
+        if (_currentItem != null && !_reloadingEngine && Environment.TickCount64 - _lastResumeSaveAt > 5000)
+        {
+            _lastResumeSaveAt = Environment.TickCount64;
+            SaveCurrentResumePosition(writeDisk: true);
+        }
         ElapsedText.Text = FormatTime(timeMs);
         long len = _mediaPlayer.Length;
         if (len > 0)
         {
+            MaybeShowPendingResume(len);
             UpdateDurationText(timeMs, len);
             _updatingSeekFromVlc = true;
             SeekSlider.Value = Math.Clamp((double)timeMs / len * 1000.0, 0, 1000);
@@ -1052,6 +1074,10 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        if (_currentItem != null)
+            SaveCurrentResumePosition(writeDisk: true);
+        HideResumeBanner();
+
         foreach (var it in _allItems) it.IsPlaying = false;
         _currentItem = item;
         _currentIndex = _allItems.IndexOf(item);
@@ -1064,6 +1090,18 @@ public sealed partial class MainWindow : Window
         _abEndMs = -1;
         _abLoopLabel = "A→B Loop: Set Point A";
         SyncAdvABLoopButton();
+
+        if (_resumePositions.TryGetValue(item.Source, out var saved) && saved.TimeMs > 0)
+        {
+            _pendingResumeSource = item.Source;
+            _pendingResumeMs = saved.TimeMs;
+        }
+        else
+        {
+            _pendingResumeSource = null;
+            _pendingResumeMs = 0;
+        }
+        _lastResumeSaveAt = Environment.TickCount64;
 
         using var media = item.IsNetworkUri
             ? new Media(_libVLC, new Uri(item.Source))
@@ -1679,6 +1717,8 @@ public sealed partial class MainWindow : Window
 
     private void Stop_Click(object sender, RoutedEventArgs e)
     {
+        SaveCurrentResumePosition(writeDisk: true);
+        HideResumeBanner();
         ShowIdleScreen(true);
         _mediaPlayer?.Stop();
     }
@@ -3813,13 +3853,115 @@ public sealed partial class MainWindow : Window
             : $"{ts.Minutes:00}:{ts.Seconds:00}";
     }
 
+    private void LoadResumePositions()
+    {
+        _resumePositions.Clear();
+        try
+        {
+            if (!File.Exists(ResumeFilePath)) return;
+            foreach (string line in File.ReadAllLines(ResumeFilePath))
+            {
+                var parts = line.Split('\t', 3);
+                if (parts.Length < 3) continue;
+                if (long.TryParse(parts[0], out long pos) && long.TryParse(parts[1], out long len) && !string.IsNullOrWhiteSpace(parts[2]))
+                    _resumePositions[parts[2]] = (pos, len);
+            }
+        }
+        catch { }
+    }
+
+    private void SaveResumePositions()
+    {
+        try
+        {
+            var lines = _resumePositions
+                .Select(kv => $"{kv.Value.TimeMs}\t{kv.Value.LengthMs}\t{kv.Key}");
+            File.WriteAllLines(ResumeFilePath, lines);
+        }
+        catch { }
+    }
+
+    private void SaveCurrentResumePosition(bool writeDisk)
+    {
+        if (_currentItem == null || _mediaPlayer == null) return;
+        long timeMs = _mediaPlayer.Time;
+        long lenMs = _mediaPlayer.Length;
+        if (lenMs <= 0) return;
+
+        bool pastStart = timeMs > lenMs * 0.01;
+        bool nearEnd = timeMs >= lenMs * 0.95;
+
+        // Avoid overwriting a saved resume point before the user answers the Continue prompt
+        if (_pendingResumeSource == _currentItem.Source && !pastStart) return;
+
+        if (nearEnd)
+            _resumePositions.Remove(_currentItem.Source);
+        else if (pastStart)
+            _resumePositions[_currentItem.Source] = (timeMs, lenMs);
+        else
+            return;
+
+        if (writeDisk) SaveResumePositions();
+    }
+
+    private void MaybeShowPendingResume(long lengthMs)
+    {
+        if (_reloadingEngine || _currentItem == null || _pendingResumeSource != _currentItem.Source) return;
+        long target = _pendingResumeMs;
+        if (lengthMs <= 0 || target <= lengthMs * 0.01 || target >= lengthMs * 0.95)
+        {
+            _pendingResumeSource = null;
+            _pendingResumeMs = 0;
+            return;
+        }
+        if (ResumeBanner.Opacity >= 1) return;
+        ResumeTimeHint.Text = $"({FormatTime(target)})";
+        ResumeBanner.Opacity = 1;
+        ResumeBanner.IsHitTestVisible = true;
+        _resumeHideTimer.Stop();
+        _resumeHideTimer.Start();
+    }
+
+    private void HideResumeBanner()
+    {
+        _resumeHideTimer.Stop();
+        _pendingResumeSource = null;
+        _pendingResumeMs = 0;
+        if (ResumeBanner != null)
+        {
+            ResumeBanner.Opacity = 0;
+            ResumeBanner.IsHitTestVisible = false;
+        }
+    }
+
+    private void ResumeContinue_Click(object sender, RoutedEventArgs e)
+    {
+        long target = _pendingResumeMs;
+        HideResumeBanner();
+        if (_mediaPlayer != null && target > 0 && _mediaPlayer.Length > 0)
+        {
+            long clamped = Math.Clamp(target, 0, _mediaPlayer.Length);
+            _mediaPlayer.Time = clamped;
+            ElapsedText.Text = FormatTime(clamped);
+            UpdateDurationText(clamped, _mediaPlayer.Length);
+            _updatingSeekFromVlc = true;
+            SeekSlider.Value = Math.Clamp((double)clamped / _mediaPlayer.Length * 1000.0, 0, 1000);
+            _updatingSeekFromVlc = false;
+            ShowOsd($"Resumed at {FormatTime(clamped)}");
+        }
+    }
+
+    private void ResumeDismiss_Click(object sender, RoutedEventArgs e) => HideResumeBanner();
+
     private void MainWindow_Closed(object sender, WindowEventArgs args)
     {
+        SaveCurrentResumePosition(writeDisk: true);
         _isDisposed = true;
         SetCursorHidden(false);
         _blankCursor?.Dispose();
         _fsHideTimer.Stop();
         _osdHideTimer.Stop();
+        _resumeHideTimer.Stop();
         _dwmTransitionRestoreTimer.Stop();
         StopRendererDiscovery();
         _mediaPlayer?.Stop();

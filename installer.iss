@@ -11,6 +11,9 @@ AppPublisher=Rahul
 DefaultDirName={autopf}\VLC WinUI
 DefaultGroupName=VLC WinUI
 DisableProgramGroupPage=yes
+UsePreviousAppDir=yes
+UsePreviousTasks=yes
+DisableDirPage=auto
 ; Per-user install by default (%LOCALAPPDATA%\Programs\VLC WinUI) — no admin prompt & keeps portable settings.txt/recent.txt writable
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
@@ -35,7 +38,13 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "openwith"; Description: "Add VLC WinUI to Windows ""Open with"" for video and audio files"; GroupDescription: "File integration:"
 
 [Files]
-Source: "obj\publish_release\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; Always update app binaries, compiled XAML, and merged PRI resources
+Source: "obj\publish_release\VlcWinUI.*"; DestDir: "{app}"; Flags: ignoreversion
+Source: "obj\publish_release\App.xbf"; DestDir: "{app}"; Flags: ignoreversion
+Source: "obj\publish_release\MainWindow.xbf"; DestDir: "{app}"; Flags: ignoreversion
+Source: "obj\publish_release\resources.pri"; DestDir: "{app}"; Flags: ignoreversion
+; Add new runtime/plugin files and only overwrite existing ones if newer (preserves user settings.txt/recent.txt/resume.txt/subtitles/)
+Source: "obj\publish_release\*"; DestDir: "{app}"; Excludes: "VlcWinUI.*,App.xbf,MainWindow.xbf,resources.pri"; Flags: comparetimestamp recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\VLC WinUI"; Filename: "{app}\VlcWinUI.exe"

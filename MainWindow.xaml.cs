@@ -3888,7 +3888,7 @@ public sealed partial class MainWindow : Window
         long lenMs = _mediaPlayer.Length;
         if (lenMs <= 0) return;
 
-        bool pastStart = timeMs > lenMs * 0.01;
+        bool pastStart = timeMs > 60_000;
         bool nearEnd = timeMs >= lenMs * 0.95;
 
         // Avoid overwriting a saved resume point before the user answers the Continue prompt
@@ -3908,7 +3908,7 @@ public sealed partial class MainWindow : Window
     {
         if (_reloadingEngine || _currentItem == null || _pendingResumeSource != _currentItem.Source) return;
         long target = _pendingResumeMs;
-        if (lengthMs <= 0 || target <= lengthMs * 0.01 || target >= lengthMs * 0.95)
+        if (lengthMs <= 0 || target <= 60_000 || target >= lengthMs * 0.95)
         {
             _pendingResumeSource = null;
             _pendingResumeMs = 0;

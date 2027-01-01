@@ -445,6 +445,56 @@
                                 IsHitTestVisible="False"
                                 Visibility="Visible" />
 
+                        <!-- Soft blurred ambient cover art backdrop for audio-only playback -->
+                        <Image x:Name="AudioArtBackdrop"
+                               Stretch="UniformToFill"
+                               Opacity="0"
+                               IsHitTestVisible="False">
+                            <Image.OpacityTransition>
+                                <ScalarTransition Duration="0:0:0.3" />
+                            </Image.OpacityTransition>
+                        </Image>
+                        <Border x:Name="AudioArtScrim"
+                                Background="#7A000000"
+                                Opacity="0"
+                                IsHitTestVisible="False">
+                            <Border.OpacityTransition>
+                                <ScalarTransition Duration="0:0:0.3" />
+                            </Border.OpacityTransition>
+                        </Border>
+
+                        <!-- Centered album art card for audio-only playback with embedded/folder artwork -->
+                        <StackPanel x:Name="AudioArtCard"
+                                    HorizontalAlignment="Center"
+                                    VerticalAlignment="Center"
+                                    IsHitTestVisible="False"
+                                    Visibility="Collapsed"
+                                    Spacing="14">
+                            <Border Width="220" Height="220"
+                                    CornerRadius="12"
+                                    BorderBrush="#38FFFFFF"
+                                    BorderThickness="1"
+                                    HorizontalAlignment="Center">
+                                <Image x:Name="AudioArtImage"
+                                       Stretch="UniformToFill" />
+                            </Border>
+                            <StackPanel Spacing="4" HorizontalAlignment="Center">
+                                <TextBlock x:Name="AudioArtTitleText"
+                                           FontSize="20"
+                                           FontWeight="SemiBold"
+                                           Foreground="#F5FFFFFF"
+                                           MaxWidth="520"
+                                           TextTrimming="CharacterEllipsis"
+                                           HorizontalAlignment="Center" />
+                                <TextBlock x:Name="AudioArtSubtitleText"
+                                           FontSize="13.5"
+                                           Foreground="#C0FFFFFF"
+                                           MaxWidth="520"
+                                           TextTrimming="CharacterEllipsis"
+                                           HorizontalAlignment="Center" />
+                            </StackPanel>
+                        </StackPanel>
+
                         <StackPanel x:Name="IdleEmblem"
                                     HorizontalAlignment="Center"
                                     VerticalAlignment="Center"
@@ -454,7 +504,8 @@
                                    Source="ms-appx:///Assets/vlc_cone.png"
                                    Width="104" Height="104"
                                    Opacity="0.96" />
-                            <TextBlock Text="Drop media or press Ctrl+O to play"
+                            <TextBlock x:Name="IdleHintText"
+                                       Text="Drop media or press Ctrl+O to play"
                                        Style="{StaticResource BodyTextBlockStyle}"
                                        Foreground="#9A9A9A"
                                        HorizontalAlignment="Center" />
@@ -486,7 +537,8 @@
                                           Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
                                           VerticalAlignment="Center" />
                                 <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                                    <TextBlock Text="Do you want to restart the playback where left off?"
+                                    <TextBlock x:Name="ResumePromptText"
+                                               Text="Do you want to restart the playback where left off?"
                                                FontSize="12.5"
                                                Foreground="{ThemeResource TextFillColorPrimaryBrush}"
                                                TextTrimming="CharacterEllipsis"
@@ -525,9 +577,9 @@
                                     HorizontalAlignment="Right"
                                     VerticalAlignment="Top"
                                     Padding="12,6"
-                                    CornerRadius="6"
-                                    Background="#D6101012"
-                                    BorderBrush="#48FFFFFF"
+                                    CornerRadius="8"
+                                    Background="{ThemeResource FullscreenControlBarBrush}"
+                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                     BorderThickness="1"
                                     Opacity="0">
                                 <Border.OpacityTransition>
@@ -545,21 +597,21 @@
                                                    FontSize="12.5"
                                                    FontWeight="Bold"
                                                    CharacterSpacing="80"
-                                                   Foreground="#FFFFFFFF"
+                                                   Foreground="{ThemeResource TextFillColorPrimaryBrush}"
                                                    VerticalAlignment="Center" />
                                         <TextBlock x:Name="HdrBadgeSub"
                                                    Text="BT.2020 · PQ"
                                                    FontSize="9.5"
                                                    FontWeight="SemiBold"
                                                    CharacterSpacing="50"
-                                                   Foreground="#BFFFFFFF"
+                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                                    VerticalAlignment="Center" />
                                     </StackPanel>
 
                                     <Border x:Name="FormatHudDivider"
                                             Width="1"
                                             Height="16"
-                                            Background="#40FFFFFF"
+                                            Background="{ThemeResource DividerStrokeColorDefaultBrush}"
                                             Visibility="Collapsed"
                                             VerticalAlignment="Center" />
 
@@ -568,24 +620,24 @@
                                                 Spacing="7"
                                                 Visibility="Collapsed"
                                                 VerticalAlignment="Center">
-                                        <FontIcon Glyph="&#xE767;" FontSize="12" Foreground="#DCEEEEEE" VerticalAlignment="Center" />
+                                        <FontIcon Glyph="&#xE767;" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
                                         <TextBlock x:Name="AudioBadgeTitle"
                                                    Text="DOLBY DIGITAL+"
                                                    FontSize="12"
                                                    FontWeight="Bold"
                                                    CharacterSpacing="60"
-                                                   Foreground="#FFFFFFFF"
+                                                   Foreground="{ThemeResource TextFillColorPrimaryBrush}"
                                                    VerticalAlignment="Center" />
                                         <Border x:Name="AudioBadgeChannels"
                                                 Padding="5,1"
                                                 CornerRadius="3"
-                                                Background="#26FFFFFF"
+                                                Background="{ThemeResource SubtleFillColorSecondaryBrush}"
                                                 VerticalAlignment="Center">
                                             <TextBlock x:Name="AudioBadgeChannelsText"
                                                        Text="5.1"
                                                        FontSize="10"
                                                        FontWeight="Bold"
-                                                       Foreground="#EFFFFFFF" />
+                                                       Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
                                         </Border>
                                     </StackPanel>
                                 </StackPanel>
@@ -596,7 +648,7 @@
                                     VerticalAlignment="Top"
                                     Padding="14,8"
                                     CornerRadius="8"
-                                    Background="{ThemeResource OsdBadgeBrush}"
+                                    Background="{ThemeResource FullscreenControlBarBrush}"
                                     BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                     BorderThickness="1"
                                     Opacity="0">
@@ -611,6 +663,218 @@
                                            FontWeight="SemiBold"
                                            Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
                             </Border>
+                        </Grid>
+
+                        <!-- Floating seek-bar hover preview card (timestamp, chapter, optional live frame) -->
+                        <Border x:Name="SeekPreviewCard"
+                                HorizontalAlignment="Left"
+                                VerticalAlignment="Bottom"
+                                Margin="0,0,0,10"
+                                Canvas.ZIndex="28"
+                                Padding="6"
+                                CornerRadius="8"
+                                Background="{ThemeResource PlaylistFloatingCardBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1"
+                                Opacity="0"
+                                IsHitTestVisible="False">
+                            <Border.OpacityTransition>
+                                <ScalarTransition Duration="0:0:0.1" />
+                            </Border.OpacityTransition>
+                            <StackPanel Spacing="4">
+                                <Border x:Name="SeekPreviewImageHost"
+                                        CornerRadius="4"
+                                        Background="#000000"
+                                        Visibility="Collapsed"
+                                        HorizontalAlignment="Center">
+                                    <Image x:Name="SeekPreviewImage"
+                                           Width="180" MaxHeight="140"
+                                           Stretch="Uniform" />
+                                </Border>
+                                <TextBlock x:Name="SeekPreviewTime"
+                                           FontSize="12"
+                                           FontWeight="SemiBold"
+                                           Foreground="{ThemeResource TextFillColorPrimaryBrush}"
+                                           HorizontalAlignment="Center" />
+                                <TextBlock x:Name="SeekPreviewChapter"
+                                           FontSize="10.5"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                           MaxWidth="180"
+                                           TextTrimming="CharacterEllipsis"
+                                           HorizontalAlignment="Center"
+                                           Visibility="Collapsed" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Hover-only Mini Player / Picture-in-Picture controls (WinUI Acrylic mini bar) -->
+                        <Grid x:Name="MiniPlayerOverlay"
+                              Canvas.ZIndex="30"
+                              Visibility="Collapsed"
+                              Opacity="0"
+                              IsHitTestVisible="False">
+                            <Grid.OpacityTransition>
+                                <ScalarTransition Duration="0:0:0.16" />
+                            </Grid.OpacityTransition>
+
+                            <!-- Split floating Acrylic top pills: Title pill (left) + Restore/Close pill (right) -->
+                            <Grid x:Name="MiniPlayerTopBar"
+                                  VerticalAlignment="Top"
+                                  HorizontalAlignment="Stretch"
+                                  Margin="10,10,10,0"
+                                  Height="32"
+                                  ColumnSpacing="8"
+                                  Background="Transparent"
+                                  PointerPressed="MiniPlayerDrag_PointerPressed"
+                                  PointerMoved="MiniPlayerDrag_PointerMoved"
+                                  PointerReleased="MiniPlayerDrag_PointerReleased">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <Border Grid.Column="0"
+                                        HorizontalAlignment="Left"
+                                        VerticalAlignment="Stretch"
+                                        Padding="12,0"
+                                        CornerRadius="10"
+                                        Background="{ThemeResource FullscreenControlBarBrush}"
+                                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                        BorderThickness="1">
+                                    <TextBlock x:Name="MiniPlayerTitle"
+                                               FontSize="11.5"
+                                               FontWeight="SemiBold"
+                                               Foreground="{ThemeResource TextFillColorPrimaryBrush}"
+                                               TextTrimming="CharacterEllipsis"
+                                               VerticalAlignment="Center" />
+                                </Border>
+                                <Border Grid.Column="1"
+                                        VerticalAlignment="Stretch"
+                                        Padding="2,0"
+                                        CornerRadius="10"
+                                        Background="{ThemeResource FullscreenControlBarBrush}"
+                                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                        BorderThickness="1">
+                                    <StackPanel Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
+                                        <Button Width="28" Height="26" Padding="0"
+                                                CornerRadius="6"
+                                                Background="Transparent" BorderThickness="0"
+                                                ToolTipService.ToolTip="Restore window (Esc)"
+                                                Click="TogglePip_Click">
+                                            <FontIcon Glyph="&#xE740;" FontSize="11"
+                                                      Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                                        </Button>
+                                        <Button Width="28" Height="26" Padding="0"
+                                                CornerRadius="6"
+                                                Background="Transparent" BorderThickness="0"
+                                                ToolTipService.ToolTip="Close"
+                                                Click="Quit_Click">
+                                            <FontIcon Glyph="&#xE711;" FontSize="11"
+                                                      Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                                        </Button>
+                                    </StackPanel>
+                                </Border>
+                            </Grid>
+
+                            <!-- Floating frosted WinUI Acrylic mini transport bar -->
+                            <Border x:Name="MiniPlayerAcrylicBar"
+                                    VerticalAlignment="Bottom"
+                                    HorizontalAlignment="Stretch"
+                                    Margin="10,0,10,10"
+                                    Padding="10,5,10,7"
+                                    CornerRadius="12"
+                                    Background="{ThemeResource FullscreenControlBarBrush}"
+                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                    BorderThickness="1">
+                                <StackPanel Spacing="2">
+                                    <!-- Row 1: Elapsed | Interactive Seek Slider | Toggleable Total / Remaining Time -->
+                                    <Grid ColumnSpacing="8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock x:Name="MiniElapsedText"
+                                                   Grid.Column="0"
+                                                   Text="00:00"
+                                                   FontSize="10.5"
+                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                                   VerticalAlignment="Center" />
+                                        <Slider x:Name="MiniPlayerSeekSlider"
+                                                Grid.Column="1"
+                                                Minimum="0" Maximum="1000" Value="0"
+                                                StepFrequency="1"
+                                                IsThumbToolTipEnabled="False"
+                                                Margin="0,-6,0,-6"
+                                                VerticalAlignment="Center"
+                                                PointerCaptureLost="MiniSeekSlider_PointerCaptureLost"
+                                                ManipulationStarted="MiniSeekSlider_ManipulationStarted"
+                                                ManipulationCompleted="MiniSeekSlider_ManipulationCompleted"
+                                                ValueChanged="MiniSeekSlider_ValueChanged" />
+                                        <Button x:Name="MiniDurationBtn"
+                                                Grid.Column="2"
+                                                Background="Transparent"
+                                                BorderThickness="0"
+                                                Padding="2,0"
+                                                MinWidth="0" MinHeight="0"
+                                                VerticalAlignment="Center"
+                                                ToolTipService.ToolTip="Click to toggle total / remaining time"
+                                                Click="DurationBtn_Click">
+                                            <TextBlock x:Name="MiniDurationText"
+                                                       Text="00:00"
+                                                       FontSize="10.5"
+                                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        </Button>
+                                    </Grid>
+
+                                    <!-- Row 2: Previous | Accent Play/Pause | Next -->
+                                    <StackPanel Orientation="Horizontal"
+                                                HorizontalAlignment="Center"
+                                                Spacing="8">
+                                        <Button Width="32" Height="28" Padding="0"
+                                                Background="Transparent" BorderThickness="0"
+                                                ToolTipService.ToolTip="Previous"
+                                                Click="Prev_Click">
+                                            <FontIcon Glyph="&#xE892;" FontSize="13"
+                                                      Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                                        </Button>
+                                        <Button Style="{StaticResource AccentButtonStyle}"
+                                                Width="38" Height="30" Padding="0"
+                                                CornerRadius="6"
+                                                ToolTipService.ToolTip="Play / Pause"
+                                                Click="PlayPause_Click">
+                                            <FontIcon x:Name="MiniPlayPauseIcon" Glyph="&#xE768;" FontSize="14" />
+                                        </Button>
+                                        <Button Width="32" Height="28" Padding="0"
+                                                Background="Transparent" BorderThickness="0"
+                                                ToolTipService.ToolTip="Next"
+                                                Click="Next_Click">
+                                            <FontIcon Glyph="&#xE893;" FontSize="13"
+                                                      Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                                        </Button>
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+                        </Grid>
+
+                        <!-- Frameless edge resize strips for Mini Player / PiP (no WS_THICKFRAME = zero white border) -->
+                        <Grid x:Name="MiniPlayerResizeLayer"
+                              Canvas.ZIndex="32"
+                              Visibility="Collapsed">
+                            <Border x:Name="PipEdgeLeft" Tag="L" Width="5" HorizontalAlignment="Left" VerticalAlignment="Stretch" Margin="0,10,0,10" Background="Transparent"
+                                    PointerPressed="PipResize_PointerPressed" PointerMoved="PipResize_PointerMoved" PointerReleased="PipResize_PointerReleased" />
+                            <Border x:Name="PipEdgeRight" Tag="R" Width="5" HorizontalAlignment="Right" VerticalAlignment="Stretch" Margin="0,10,0,14" Background="Transparent"
+                                    PointerPressed="PipResize_PointerPressed" PointerMoved="PipResize_PointerMoved" PointerReleased="PipResize_PointerReleased" />
+                            <Border x:Name="PipEdgeTop" Tag="T" Height="4" HorizontalAlignment="Stretch" VerticalAlignment="Top" Margin="10,0,10,0" Background="Transparent"
+                                    PointerPressed="PipResize_PointerPressed" PointerMoved="PipResize_PointerMoved" PointerReleased="PipResize_PointerReleased" />
+                            <Border x:Name="PipEdgeBottom" Tag="B" Height="4" HorizontalAlignment="Stretch" VerticalAlignment="Bottom" Margin="12,0,12,0" Background="Transparent"
+                                    PointerPressed="PipResize_PointerPressed" PointerMoved="PipResize_PointerMoved" PointerReleased="PipResize_PointerReleased" />
+                            <Border x:Name="PipCornerTL" Tag="TL" Width="10" Height="10" HorizontalAlignment="Left" VerticalAlignment="Top" Background="Transparent"
+                                    PointerPressed="PipResize_PointerPressed" PointerMoved="PipResize_PointerMoved" PointerReleased="PipResize_PointerReleased" />
+                            <Border x:Name="PipCornerTR" Tag="TR" Width="8" Height="8" HorizontalAlignment="Right" VerticalAlignment="Top" Background="Transparent"
+                                    PointerPressed="PipResize_PointerPressed" PointerMoved="PipResize_PointerMoved" PointerReleased="PipResize_PointerReleased" />
+                            <Border x:Name="PipCornerBL" Tag="BL" Width="12" Height="12" HorizontalAlignment="Left" VerticalAlignment="Bottom" Background="Transparent"
+                                    PointerPressed="PipResize_PointerPressed" PointerMoved="PipResize_PointerMoved" PointerReleased="PipResize_PointerReleased" />
+                            <Border x:Name="MiniPlayerCornerGrip" Tag="BR" Width="12" Height="12" HorizontalAlignment="Right" VerticalAlignment="Bottom" Background="Transparent"
+                                    PointerPressed="PipResize_PointerPressed" PointerMoved="PipResize_PointerMoved" PointerReleased="PipResize_PointerReleased" />
                         </Grid>
                     </Grid>
 
@@ -687,18 +951,25 @@
                                            Foreground="{ThemeResource TextFillColorPrimaryBrush}"
                                            HorizontalAlignment="Right"
                                            VerticalAlignment="Center" />
-                                <Slider x:Name="SeekSlider"
-                                        Grid.Column="1"
-                                        Minimum="0"
-                                        Maximum="1000"
-                                        Value="0"
-                                        StepFrequency="1"
-                                        IsThumbToolTipEnabled="False"
-                                        VerticalAlignment="Center"
-                                        PointerCaptureLost="SeekSlider_PointerCaptureLost"
-                                        ManipulationStarted="SeekSlider_ManipulationStarted"
-                                        ManipulationCompleted="SeekSlider_ManipulationCompleted"
-                                        ValueChanged="SeekSlider_ValueChanged" />
+                                <Grid Grid.Column="1" VerticalAlignment="Center">
+                                    <Slider x:Name="SeekSlider"
+                                            Minimum="0"
+                                            Maximum="1000"
+                                            Value="0"
+                                            StepFrequency="1"
+                                            IsThumbToolTipEnabled="False"
+                                            VerticalAlignment="Center"
+                                            PointerCaptureLost="SeekSlider_PointerCaptureLost"
+                                            ManipulationStarted="SeekSlider_ManipulationStarted"
+                                            ManipulationCompleted="SeekSlider_ManipulationCompleted"
+                                            ValueChanged="SeekSlider_ValueChanged" />
+                                    <Canvas x:Name="ChapterTicksCanvas"
+                                            Margin="10,0,10,0"
+                                            Height="12"
+                                            VerticalAlignment="Center"
+                                            IsHitTestVisible="False"
+                                            SizeChanged="ChapterTicksCanvas_SizeChanged" />
+                                </Grid>
                                 <Button x:Name="DurationBtn"
                                         Grid.Column="2"
                                         Background="Transparent"
@@ -757,6 +1028,12 @@
                                                   ToolTipService.ToolTip="Fullscreen (F)"
                                                   Click="ToggleFullscreen_Click">
                                         <FontIcon x:Name="FullscreenIcon" Glyph="&#xE740;" FontSize="14" />
+                                    </ToggleButton>
+                                    <ToggleButton x:Name="PipBtn"
+                                                  Width="34" Height="34" Padding="0"
+                                                  ToolTipService.ToolTip="Mini Player / Picture-in-Picture (Ctrl+Shift+P)"
+                                                  Click="TogglePip_Click">
+                                        <FontIcon Glyph="&#xE8A7;" FontSize="14" />
                                     </ToggleButton>
                                     <Button x:Name="EqBtn"
                                             Width="34" Height="34" Padding="0"

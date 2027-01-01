@@ -8,7 +8,9 @@ using System.Net.Http;
 using System.Numerics;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.WindowsRuntime;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using LibVLCSharp.Platforms.Windows;
 using LibVLCSharp.Shared;
@@ -26,6 +28,7 @@ using Windows.ApplicationModel.DataTransfer;
 using Windows.Graphics;
 using Windows.Storage;
 using Windows.Storage.Pickers;
+using Windows.Storage.Streams;
 using Windows.System;
 using WinRT.Interop;
 using VlcWinUI.Models;
@@ -38,6 +41,28 @@ public sealed partial class MainWindow : Window
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
     [DllImport("dwmapi.dll")]
     private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT { public int X; public int Y; }
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetCursorPos(out POINT lpPoint);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
+    private static extern IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex);
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
+    private static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+    private const int GWL_STYLE = -16;
+    private const long WS_CAPTION = 0x00C00000L;
+    private const long WS_THICKFRAME = 0x00040000L;
+    private const long WS_BORDER = 0x00800000L;
+    private const long WS_DLGFRAME = 0x00400000L;
+    private const uint SWP_NOSIZE = 0x0001;
+    private const uint SWP_NOMOVE = 0x0002;
+    private const uint SWP_NOZORDER = 0x0004;
+    private const uint SWP_FRAMECHANGED = 0x0020;
+    private const uint DWMWA_COLOR_NONE = 0xFFFFFFFE;
     private const int DWMWA_TRANSITIONS_FORCEDISABLED = 3;
     private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
     private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
@@ -82,11 +107,58 @@ public sealed partial class MainWindow : Window
     private readonly ObservableCollection<PlaylistItem> _visibleItems = new();
     private readonly List<string> _recentMedia = new();
     private readonly Dictionary<string, (long TimeMs, long LengthMs)> _resumePositions = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, (int AudioId, int SubId)> _rememberedTracks = new(StringComparer.OrdinalIgnoreCase);
+    private string? _tracksRestoredForSource;
     private string? _pendingResumeSource;
     private long _pendingResumeMs;
     private long _lastResumeSaveAt;
     private readonly DispatcherTimer _resumeHideTimer;
     private string ResumeFilePath => Path.Combine(AppContext.BaseDirectory, "resume.txt");
+    private string TracksFilePath => Path.Combine(AppContext.BaseDirectory, "tracks.txt");
+    private bool _resumeEnabled = true;
+    private bool _rememberTracks = true;
+    private int _wheelSeekSec = 5;
+    private int _volumeCap = 200;
+    private bool _alwaysFitDefault = true;
+
+    // Taskbar preview controls bridge
+    private SystemMediaBridge? _mediaBridge;
+
+    // Seek-bar hover preview & chapter ticks (powered by bundled LibVLC — zero ffmpeg dependency)
+    private ChapterDescription[]? _chapters;
+    private SeekThumbnailProvider? _thumbProvider;
+    private WriteableBitmap? _seekPreviewBitmap;
+    private int _seekPreviewBmpW;
+    private int _seekPreviewBmpH;
+    private long _shownThumbBucket = -1;
+    private double _lastSeekHoverXInHost;
+    private bool _isHoveringSeek;
+
+    // Mini Player / Picture-in-Picture
+    private bool _isPipMode;
+    private PointInt32 _prePipPos;
+    private SizeInt32 _prePipSize;
+    private bool _prePipWasMaximized;
+    private bool _prePipWasResizable = true;
+    private IntPtr _savedPipStyle;
+    private bool _prePipWasPlaylistOpen;
+    private bool _prePipWasMinimal;
+    private readonly DispatcherTimer _pipHideTimer;
+    private bool _pipDragging;
+    private POINT _pipDragStartCursor;
+    private PointInt32 _pipDragStartPos;
+    private string? _pipResizeEdge;
+    private POINT _pipResizeStartCursor;
+    private PointInt32 _pipResizeStartPos;
+    private SizeInt32 _pipResizeStartSize;
+    private bool _pipResizeCursorsSet;
+    private bool _isMiniSeeking;
+
+    // Audio-only Cover Art + Blurred Backdrop
+    private bool _videoTrackDisabled;
+    private bool _currentIsAudioOnly;
+    private string? _lastArtworkSource;
+    private SoftwareBitmapSource? _artworkBackdropSource;
     private readonly List<string> _loadedExternalSubUris = new();
     private readonly SubtitleSettings _subSettings = new();
     private readonly OpenSubtitlesSettings _osSettings = new();
@@ -232,8 +304,15 @@ public sealed partial class MainWindow : Window
         PlaylistPaneBorder.Shadow = playlistShadow;
         LoadRecentMedia();
         LoadResumePositions();
+        LoadRememberedTracks();
         LoadSettings();
         BuildEqualizerUi();
+
+        _mediaBridge = new SystemMediaBridge(
+            _hwnd,
+            onPlayPause: () => DispatcherQueue.TryEnqueue(() => { if (!_isDisposed) PlayPause_Click(this, new RoutedEventArgs()); }),
+            onPrev: () => DispatcherQueue.TryEnqueue(() => { if (!_isDisposed) Prev_Click(this, new RoutedEventArgs()); }),
+            onNext: () => DispatcherQueue.TryEnqueue(() => { if (!_isDisposed) Next_Click(this, new RoutedEventArgs()); }));
 
         _fsHideTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.2) };
         _fsHideTimer.Tick += (_, _) =>
@@ -254,6 +333,8 @@ public sealed partial class MainWindow : Window
         {
             if (_isFullscreen)
                 ControlBar.Background = GetThemeBrush("FullscreenControlBarBrush");
+            if (_isPipMode)
+                ApplyResumeBannerMode(pip: true);
         };
 
         _osdHideTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1.3) };
@@ -274,14 +355,41 @@ public sealed partial class MainWindow : Window
         _resumeHideTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(8) };
         _resumeHideTimer.Tick += (_, _) => HideResumeBanner();
 
+        _thumbProvider = new SeekThumbnailProvider(frame =>
+            DispatcherQueue.TryEnqueue(() => RenderSeekThumbnail(frame)));
+
+        _pipHideTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1.5) };
+        _pipHideTimer.Tick += (_, _) =>
+        {
+            if (_isPipMode && !_pipDragging) SetMiniPlayerOverlayVisible(false);
+            _pipHideTimer.Stop();
+        };
+
         // Use PreviewKeyDown so A/C/V/B/Z/G/H/J/K/Space/Arrows intercept before Buttons/Sliders double-handle them;
         // attach RightTapped with handledEventsToo=true so SwapChainPanel never swallows right-clicks.
-        RootGrid.Loaded += (_, _) => UpdateTitleBarInsets();
+        RootGrid.Loaded += (_, _) =>
+        {
+            UpdateTitleBarInsets();
+            _mediaBridge?.EnsureThumbButtons();
+        };
         RootGrid.SizeChanged += (_, _) => UpdateTitleBarInsets();
         RootGrid.PreviewKeyDown += RootGrid_PreviewKeyDown;
+        RootGrid.PointerExited += (_, _) =>
+        {
+            if (_isPipMode && !_pipDragging)
+            {
+                _pipHideTimer.Stop();
+                SetMiniPlayerOverlayVisible(false);
+            }
+        };
         VideoHost.AddHandler(UIElement.RightTappedEvent, new RightTappedEventHandler(VideoHost_RightTapped), true);
         SeekSlider.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(SeekSlider_PointerPressed), true);
         SeekSlider.AddHandler(UIElement.PointerReleasedEvent, new PointerEventHandler(SeekSlider_PointerReleased), true);
+        MiniPlayerSeekSlider.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(MiniSeekSlider_PointerPressed), true);
+        MiniPlayerSeekSlider.AddHandler(UIElement.PointerReleasedEvent, new PointerEventHandler(MiniSeekSlider_PointerReleased), true);
+        MiniPlayerSeekSlider.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler(SeekRow_PointerWheelChanged), true);
+        SeekSlider.AddHandler(UIElement.PointerMovedEvent, new PointerEventHandler(SeekSlider_PointerMoved), true);
+        SeekSlider.AddHandler(UIElement.PointerExitedEvent, new PointerEventHandler(SeekSlider_PointerExited), true);
         SeekRowGrid.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler(SeekRow_PointerWheelChanged), true);
         VolumeSlider.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler(Volume_PointerWheelChanged), true);
         MuteBtn.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler(Volume_PointerWheelChanged), true);
@@ -426,7 +534,7 @@ public sealed partial class MainWindow : Window
         mp.ESAdded += (_, _) => DispatcherQueue.TryEnqueue(() => { if (mp == _mediaPlayer) RefreshAllDynamicMenus(); });
         mp.ESDeleted += (_, _) => DispatcherQueue.TryEnqueue(() => { if (mp == _mediaPlayer) RefreshAllDynamicMenus(); });
         mp.ChapterChanged += (_, _) => DispatcherQueue.TryEnqueue(() => { if (mp == _mediaPlayer) RefreshTitleChapterMenus(); });
-        mp.TitleChanged += (_, _) => DispatcherQueue.TryEnqueue(() => { if (mp == _mediaPlayer) RefreshTitleChapterMenus(); });
+        mp.TitleChanged += (_, _) => DispatcherQueue.TryEnqueue(() => { if (mp == _mediaPlayer) { RefreshTitleChapterMenus(); RebuildChapterTicks(); } });
         mp.AudioDevice += (_, args) => DispatcherQueue.TryEnqueue(() =>
         {
             if (mp != _mediaPlayer || args.AudioDevice == null) return;
@@ -764,7 +872,7 @@ public sealed partial class MainWindow : Window
                         if (savedAudioTrack >= 0) mp.SetAudioTrack(savedAudioTrack);
                         if (_subSettings.Enabled && savedSubTrack >= 0) mp.SetSpu(savedSubTrack);
                         if (!wasPlaying) mp.Pause();
-                        ShowIdleScreen(mp.VideoTrackCount <= 0 && string.IsNullOrEmpty(_activeVisualization));
+                        ShowIdleScreen((_videoTrackDisabled || mp.VideoTrackCount <= 0) && string.IsNullOrEmpty(_activeVisualization));
                         RefreshAllDynamicMenus();
                     });
                 });
@@ -783,27 +891,44 @@ public sealed partial class MainWindow : Window
     // ==================== PLAYBACK EVENTS ====================
     private void ShowIdleScreen(bool show)
     {
-        var vis = show ? Visibility.Visible : Visibility.Collapsed;
-        VideoMask.Visibility = vis;
-        IdleEmblem.Visibility = vis;
+        VideoMask.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        bool showingArt = show && _currentIsAudioOnly && AudioArtCard.Visibility == Visibility.Visible;
+        IdleEmblem.Visibility = (show && !showingArt) ? Visibility.Visible : Visibility.Collapsed;
+        if (IdleHintText != null)
+            IdleHintText.Visibility = (_mediaPlayer?.Media == null) ? Visibility.Visible : Visibility.Collapsed;
+        if (!show)
+        {
+            AudioArtCard.Visibility = Visibility.Collapsed;
+            AudioArtBackdrop.Opacity = 0;
+            AudioArtScrim.Opacity = 0;
+        }
     }
 
     private void OnPlaying()
     {
         PlayPauseIcon.Glyph = "\uE769";
         MenuPlayPause.Text = "Pause";
-        ShowIdleScreen((_mediaPlayer?.VideoTrackCount ?? 0) <= 0 && string.IsNullOrEmpty(_activeVisualization));
+        bool noVideoTrack = (_mediaPlayer?.VideoTrackCount ?? 0) <= 0 && string.IsNullOrEmpty(_activeVisualization);
+        _currentIsAudioOnly = noVideoTrack;
+        ShowIdleScreen(noVideoTrack || (_videoTrackDisabled && string.IsNullOrEmpty(_activeVisualization)));
         if (_isFullscreen && _controlsVisibleInFs)
         {
             _fsHideTimer.Stop();
             _fsHideTimer.Start();
         }
+        UpdateBridgeState(playing: true);
         RefreshAllDynamicMenus();
         RefreshAudioDeviceMenu();
         UpdatePlaybackMenuStates();
+        RebuildChapterTicks();
+        TryRestoreRememberedTracks();
         UpdateTitle();
-        if (_currentItem != null && _formatHudShownForSource != _currentItem.Source)
-            _ = InspectAndShowFormatHudAsync(_currentItem, forceShow: false);
+        if (_currentItem != null)
+        {
+            _ = UpdateAudioArtworkAndMetadataAsync(_currentItem);
+            if (_formatHudShownForSource != _currentItem.Source)
+                _ = InspectAndShowFormatHudAsync(_currentItem, forceShow: false);
+        }
     }
 
     private void OnPaused()
@@ -811,6 +936,7 @@ public sealed partial class MainWindow : Window
         PlayPauseIcon.Glyph = "\uE768";
         MenuPlayPause.Text = "Play";
         _fsHideTimer.Stop();
+        UpdateBridgeState(playing: false);
         UpdatePlaybackMenuStates();
         if (_isFullscreen) SetFullscreenControlsVisible(true);
     }
@@ -819,11 +945,18 @@ public sealed partial class MainWindow : Window
     {
         PlayPauseIcon.Glyph = "\uE768";
         MenuPlayPause.Text = "Play";
+        _videoTrackDisabled = false;
+        _currentIsAudioOnly = false;
+        ClearAudioArtwork();
         ShowIdleScreen(true);
+        if (IdleHintText != null) IdleHintText.Visibility = Visibility.Visible;
         ElapsedText.Text = "00:00";
         UpdateDurationText(0, 0);
         _updatingSeekFromVlc = true;
         SeekSlider.Value = 0;
+        if (MiniPlayerSeekSlider != null) MiniPlayerSeekSlider.Value = 0;
+        if (MiniElapsedText != null) MiniElapsedText.Text = "00:00";
+        if (MiniDurationText != null) MiniDurationText.Text = "00:00";
         _updatingSeekFromVlc = false;
         SetWindowTitle(null);
         _abStartMs = -1;
@@ -833,6 +966,11 @@ public sealed partial class MainWindow : Window
         FormatHudPanel.Opacity = 0;
         OsdBadge.Translation = Vector3.Zero;
         _formatHudTimer.Stop();
+        _chapters = null;
+        ChapterTicksCanvas.Children.Clear();
+        _thumbProvider?.ClearMedia();
+        HideSeekPreview(resetImage: true);
+        UpdateBridgeState(playing: false);
         SyncAdvABLoopButton();
         RefreshTitleChapterMenus();
         UpdatePlaybackMenuStates();
@@ -861,10 +999,18 @@ public sealed partial class MainWindow : Window
         UpdateDurationText(_mediaPlayer?.Time ?? 0, lengthMs);
         if (_currentItem != null)
             _currentItem.DurationText = FormatTime(lengthMs);
-        if ((_mediaPlayer?.VideoTrackCount > 0 || !string.IsNullOrEmpty(_activeVisualization)) && _mediaPlayer?.IsPlaying == true)
+        if (((!_videoTrackDisabled && _mediaPlayer?.VideoTrackCount > 0) || !string.IsNullOrEmpty(_activeVisualization)) && _mediaPlayer?.IsPlaying == true)
+        {
+            _currentIsAudioOnly = false;
+            ClearAudioArtwork();
             ShowIdleScreen(false);
+        }
+        RebuildChapterTicks();
+        TryRestoreRememberedTracks();
         RefreshTitleChapterMenus();
         UpdatePlaybackMenuStates();
+        if (_currentItem != null && !_currentItem.IsNetworkUri && (_mediaPlayer?.VideoTrackCount ?? 0) > 0 && File.Exists(_currentItem.Source))
+            _thumbProvider?.Warm(_currentItem.Source, GetActiveVideoDisplayAspect());
     }
 
     private void OnTimeChanged(long timeMs)
@@ -885,24 +1031,33 @@ public sealed partial class MainWindow : Window
             SaveCurrentResumePosition(writeDisk: true);
         }
         ElapsedText.Text = FormatTime(timeMs);
+        if (MiniElapsedText != null && !_isMiniSeeking) MiniElapsedText.Text = FormatTime(timeMs);
         long len = _mediaPlayer.Length;
         if (len > 0)
         {
             MaybeShowPendingResume(len);
             UpdateDurationText(timeMs, len);
             _updatingSeekFromVlc = true;
-            SeekSlider.Value = Math.Clamp((double)timeMs / len * 1000.0, 0, 1000);
+            double pct = Math.Clamp((double)timeMs / len * 1000.0, 0, 1000);
+            SeekSlider.Value = pct;
+            if (MiniPlayerSeekSlider != null && !_isMiniSeeking) MiniPlayerSeekSlider.Value = pct;
             _updatingSeekFromVlc = false;
         }
-        if (_mediaPlayer.VideoTrackCount > 0 && _mediaPlayer.IsPlaying && IdleEmblem.Visibility == Visibility.Visible)
+        if (!_videoTrackDisabled && _mediaPlayer.VideoTrackCount > 0 && _mediaPlayer.IsPlaying && (IdleEmblem.Visibility == Visibility.Visible || AudioArtCard.Visibility == Visibility.Visible))
+        {
+            _currentIsAudioOnly = false;
+            ClearAudioArtwork();
             ShowIdleScreen(false);
+        }
     }
 
     private void UpdateDurationText(long timeMs, long lengthMs)
     {
         if (lengthMs <= 0)
         {
-            DurationText.Text = _showRemainingTime ? "−00:00" : "00:00";
+            string zeroTxt = _showRemainingTime ? "−00:00" : "00:00";
+            DurationText.Text = zeroTxt;
+            if (MiniDurationText != null) MiniDurationText.Text = zeroTxt;
             if (StatusBarTime != null) StatusBarTime.Text = "00:00 / 00:00";
             return;
         }
@@ -911,22 +1066,26 @@ public sealed partial class MainWindow : Window
         if (_showRemainingTime)
         {
             long rem = Math.Max(0, lengthMs - Math.Max(0, timeMs));
-            DurationText.Text = $"−{FormatTime(rem)}";
+            string remTxt = $"−{FormatTime(rem)}";
+            DurationText.Text = remTxt;
+            if (MiniDurationText != null) MiniDurationText.Text = remTxt;
         }
         else
         {
-            DurationText.Text = FormatTime(lengthMs);
+            string totalTxt = FormatTime(lengthMs);
+            DurationText.Text = totalTxt;
+            if (MiniDurationText != null) MiniDurationText.Text = totalTxt;
         }
     }
 
     private void DurationBtn_Click(object sender, RoutedEventArgs e)
     {
         _showRemainingTime = !_showRemainingTime;
-        ToolTipService.SetToolTip(
-            DurationBtn,
-            _showRemainingTime
-                ? "Remaining time (click for total)"
-                : "Total time (click for remaining)");
+        string tip = _showRemainingTime
+            ? "Remaining time (click for total)"
+            : "Total time (click for remaining)";
+        ToolTipService.SetToolTip(DurationBtn, tip);
+        if (MiniDurationBtn != null) ToolTipService.SetToolTip(MiniDurationBtn, tip);
         UpdateDurationText(_mediaPlayer?.Time ?? 0, _mediaPlayer?.Length ?? 0);
         SaveSettings();
     }
@@ -962,6 +1121,8 @@ public sealed partial class MainWindow : Window
             : "VLC media player";
         if (StatusBarTitle != null)
             StatusBarTitle.Text = _activeWindowVideoTitle ?? "Ready";
+        if (MiniPlayerTitle != null)
+            MiniPlayerTitle.Text = _activeWindowVideoTitle ?? "VLC media player";
         UpdateTitleDisplay();
     }
 
@@ -1147,12 +1308,20 @@ public sealed partial class MainWindow : Window
         _currentFormatInfo = null;
         _formatInspectedSource = null;
         _formatHudShownForSource = null;
+        _tracksRestoredForSource = null;
+        _chapters = null;
+        ChapterTicksCanvas.Children.Clear();
+        _thumbProvider?.ClearMedia();
+        HideSeekPreview(resetImage: true);
+        ClearAudioArtwork();
+        _videoTrackDisabled = false;
+        _currentIsAudioOnly = false;
         FormatHudPanel.Opacity = 0;
         OsdBadge.Translation = Vector3.Zero;
         _formatHudTimer.Stop();
         SyncAdvABLoopButton();
 
-        if (_resumePositions.TryGetValue(item.Source, out var saved) && saved.TimeMs > 0)
+        if (_resumeEnabled && _resumePositions.TryGetValue(item.Source, out var saved) && saved.TimeMs > 0)
         {
             _pendingResumeSource = item.Source;
             _pendingResumeMs = saved.TimeMs;
@@ -1400,7 +1569,7 @@ public sealed partial class MainWindow : Window
     private MenuFlyoutSubItem BuildAudioContextSubmenu(bool hasMedia)
     {
         var sub = new MenuFlyoutSubItem { Text = "Audio" };
-        var audioTrack = CloneTrackSubmenu("Audio Track", _mediaPlayer?.AudioTrackDescription, _mediaPlayer?.AudioTrack ?? -1, id => { _mediaPlayer?.SetAudioTrack(id); RefreshAllDynamicMenus(); if (_currentItem != null) _ = InspectAndShowFormatHudAsync(_currentItem, forceShow: true, audioTrackIdOverride: id); });
+        var audioTrack = CloneTrackSubmenu("Audio Track", _mediaPlayer?.AudioTrackDescription, _mediaPlayer?.AudioTrack ?? -1, id => { _mediaPlayer?.SetAudioTrack(id); RecordCurrentTracks(audioIdOverride: id); RefreshAllDynamicMenus(); if (_currentItem != null) _ = InspectAndShowFormatHudAsync(_currentItem, forceShow: true, audioTrackIdOverride: id); });
         audioTrack.IsEnabled = hasMedia && (_mediaPlayer?.AudioTrackDescription?.Length ?? 0) > 0;
         sub.Items.Add(audioTrack);
         sub.Items.Add(BuildAudioDeviceSubmenu());
@@ -1417,7 +1586,7 @@ public sealed partial class MainWindow : Window
     private MenuFlyoutSubItem BuildVideoContextSubmenu(bool hasVideo)
     {
         var sub = new MenuFlyoutSubItem { Text = "Video" };
-        var videoTrack = CloneTrackSubmenu("Video Track", _mediaPlayer?.VideoTrackDescription, _mediaPlayer?.VideoTrack ?? -1, id => { _mediaPlayer?.SetVideoTrack(id); RefreshAllDynamicMenus(); });
+        var videoTrack = CloneTrackSubmenu("Video Track", _mediaPlayer?.VideoTrackDescription, _videoTrackDisabled ? -1 : (_mediaPlayer?.VideoTrack ?? -1), ApplyVideoTrack);
         videoTrack.IsEnabled = hasVideo;
         sub.Items.Add(videoTrack);
         sub.Items.Add(new MenuFlyoutSeparator());
@@ -1450,7 +1619,7 @@ public sealed partial class MainWindow : Window
     {
         var sub = new MenuFlyoutSubItem { Text = "Subtitle" };
         sub.Items.Add(MakeItem("Add Subtitle File...", null, AddSubtitle_Click));
-        var subTrack = CloneTrackSubmenu("Sub Track", _mediaPlayer?.SpuDescription, _mediaPlayer?.Spu ?? -1, id => { _mediaPlayer?.SetSpu(id); RefreshAllDynamicMenus(); });
+        var subTrack = CloneTrackSubmenu("Sub Track", _mediaPlayer?.SpuDescription, _mediaPlayer?.Spu ?? -1, id => { _mediaPlayer?.SetSpu(id); RecordCurrentTracks(subIdOverride: id); RefreshAllDynamicMenus(); });
         subTrack.IsEnabled = hasMedia && (_mediaPlayer?.SpuDescription?.Length ?? 0) > 0;
         sub.Items.Add(subTrack);
         return sub;
@@ -1974,6 +2143,7 @@ public sealed partial class MainWindow : Window
         SaveCurrentResumePosition(writeDisk: true);
         HideResumeBanner();
         ShowIdleScreen(true);
+        if (IdleHintText != null) IdleHintText.Visibility = Visibility.Visible;
         _mediaPlayer?.Stop();
     }
     private void Prev_Click(object sender, RoutedEventArgs e)
@@ -2264,6 +2434,7 @@ public sealed partial class MainWindow : Window
         int idx = Array.FindIndex(tracks, t => t.Id == _mediaPlayer.AudioTrack);
         var next = tracks[(idx + 1) % tracks.Length];
         _mediaPlayer.SetAudioTrack(next.Id);
+        RecordCurrentTracks(audioIdOverride: next.Id);
         ShowOsd($"Audio track: {next.Name}");
         RefreshAllDynamicMenus();
         if (_currentItem != null)
@@ -2278,6 +2449,7 @@ public sealed partial class MainWindow : Window
         int idx = Array.FindIndex(tracks, t => t.Id == _mediaPlayer.Spu);
         var next = tracks[(idx + 1) % tracks.Length];
         _mediaPlayer.SetSpu(next.Id);
+        RecordCurrentTracks(subIdOverride: next.Id);
         ShowOsd($"Subtitle: {next.Name}");
         RefreshAllDynamicMenus();
     }
@@ -2317,16 +2489,24 @@ public sealed partial class MainWindow : Window
     private void VolDown_Click(object sender, RoutedEventArgs e) => AdjustVolume(-5);
     private void AdjustVolume(int delta)
     {
-        double next = Math.Clamp(VolumeSlider.Value + delta, 0, 200);
+        double next = Math.Clamp(VolumeSlider.Value + delta, 0, _volumeCap);
         VolumeSlider.Value = next;
         ShowOsd($"Volume {(int)next}%");
     }
 
     private void UpdateVolumeGlyph(int vol, bool muted)
     {
-        if (VolumeIcon == null) return;
-        VolumeIcon.Glyph = (muted || vol == 0) ? "\uE74F"
+        string glyph = (muted || vol == 0) ? "\uE74F"
             : (vol < 35 ? "\uE993" : (vol < 70 ? "\uE994" : "\uE995"));
+        if (VolumeIcon != null) VolumeIcon.Glyph = glyph;
+    }
+
+    private void ApplyVolumeCap()
+    {
+        if (VolumeSlider == null) return;
+        VolumeSlider.Maximum = _volumeCap;
+        if (VolumeSlider.Value > _volumeCap)
+            VolumeSlider.Value = _volumeCap;
     }
 
     private void SpeedSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e) => SetSpeed((float)e.NewValue, false);
@@ -2600,6 +2780,16 @@ public sealed partial class MainWindow : Window
 
     private void RootGrid_PointerMoved(object sender, PointerRoutedEventArgs e)
     {
+        if (_isPipMode)
+        {
+            SetMiniPlayerOverlayVisible(true);
+            if (!_pipDragging)
+            {
+                _pipHideTimer.Stop();
+                _pipHideTimer.Start();
+            }
+            return;
+        }
         if (!_isFullscreen) return;
         var pos = e.GetCurrentPoint(RootGrid).Position;
         if (Environment.TickCount64 - _fsEnteredAt < 200)
@@ -2614,7 +2804,11 @@ public sealed partial class MainWindow : Window
         _fsHideTimer.Start();
     }
 
-    private void VideoHost_DoubleTapped(object sender, DoubleTappedRoutedEventArgs e) => SetFullscreen(!_isFullscreen);
+    private void VideoHost_DoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
+    {
+        if (_isPipMode) { SetPipMode(false); return; }
+        SetFullscreen(!_isFullscreen);
+    }
     private void VideoHost_PointerPressed(object sender, PointerRoutedEventArgs e)
     {
         if (_isFullscreen && !_controlsVisibleInFs)
@@ -2650,7 +2844,7 @@ public sealed partial class MainWindow : Window
 
         bool ctrl = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
         bool shift = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
-        long step = ctrl ? 30_000 : (shift ? 2_000 : 5_000);
+        long step = ctrl ? 30_000 : (shift ? 2_000 : _wheelSeekSec * 1000L);
 
         long baseMs = (now - _wheelSeekAt < 450 && _wheelSeekTargetMs >= 0)
             ? _wheelSeekTargetMs
@@ -2826,16 +3020,30 @@ public sealed partial class MainWindow : Window
                     else if (key.Equals("video.upscalemode", StringComparison.OrdinalIgnoreCase)
                              && val is "linear" or "point" or "processor" or "super")
                         _d3d11UpscaleMode = val;
+                    else if (key.Equals("video.alwaysfit", StringComparison.OrdinalIgnoreCase))
+                        _alwaysFitDefault = !val.Equals("false", StringComparison.OrdinalIgnoreCase);
+                    else if (key.Equals("playback.resume", StringComparison.OrdinalIgnoreCase))
+                        _resumeEnabled = !val.Equals("false", StringComparison.OrdinalIgnoreCase);
+                    else if (key.Equals("playback.remembertracks", StringComparison.OrdinalIgnoreCase))
+                        _rememberTracks = !val.Equals("false", StringComparison.OrdinalIgnoreCase);
+                    else if (key.Equals("playback.wheelseek", StringComparison.OrdinalIgnoreCase)
+                             && int.TryParse(val, out int ws) && ws is 2 or 5 or 10 or 15)
+                        _wheelSeekSec = ws;
+                    else if (key.Equals("audio.volumecap", StringComparison.OrdinalIgnoreCase)
+                             && int.TryParse(val, out int vc) && vc is 100 or 125 or 200)
+                        _volumeCap = vc;
                 }
             }
         }
         catch { }
+        _alwaysFitWindow = _alwaysFitDefault;
         _showRemainingTime = remaining;
-        ToolTipService.SetToolTip(
-            DurationBtn,
-            _showRemainingTime
-                ? "Remaining time (click for total)"
-                : "Total time (click for remaining)");
+        string tip = _showRemainingTime
+            ? "Remaining time (click for total)"
+            : "Total time (click for remaining)";
+        ToolTipService.SetToolTip(DurationBtn, tip);
+        if (MiniDurationBtn != null) ToolTipService.SetToolTip(MiniDurationBtn, tip);
+        ApplyVolumeCap();
         UpdateDurationText(0, 0);
         SetDense(dense, showOsd: false, save: false);
     }
@@ -2858,6 +3066,11 @@ public sealed partial class MainWindow : Window
                 lines.Add($"os.password={_osSettings.Password}");
             lines.Add($"video.hdrmode={_d3d11HdrMode}");
             lines.Add($"video.upscalemode={_d3d11UpscaleMode}");
+            lines.Add($"video.alwaysfit={(_alwaysFitDefault ? "true" : "false")}");
+            lines.Add($"playback.resume={(_resumeEnabled ? "true" : "false")}");
+            lines.Add($"playback.remembertracks={(_rememberTracks ? "true" : "false")}");
+            lines.Add($"playback.wheelseek={_wheelSeekSec}");
+            lines.Add($"audio.volumecap={_volumeCap}");
             File.WriteAllLines(SettingsFilePath, lines);
         }
         catch { }
@@ -3311,14 +3524,9 @@ public sealed partial class MainWindow : Window
         };
         root.Children.Add(marginBox);
 
-        // --- Section: Video Output (Direct3D11 — HDR & Upscaling) ---
-        root.Children.Add(new Border
-        {
-            Height = 1,
-            Margin = new Thickness(0, 4, 0, 0),
-            Background = new SolidColorBrush(ColorHelper.FromArgb(40, 160, 160, 160))
-        });
-        root.Children.Add(new TextBlock { Text = "Video Output (Direct3D11 — HDR & Upscaling)", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+        // --- Tab 2: Video & HDR ---
+        var videoRoot = new StackPanel { Spacing = 12, Padding = new Thickness(4, 10, 12, 8) };
+        videoRoot.Children.Add(new TextBlock { Text = "Direct3D11 — HDR & Upscaling", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
 
         var (nvTrueHdrOk, nvReason) = DisplayHdrInfo.DetectNvidiaTrueHdrSupport();
         var hdrOptions = new[]
@@ -3337,7 +3545,7 @@ public sealed partial class MainWindow : Window
                 hdrIdx = i;
         }
         hdrCombo.SelectedIndex = hdrIdx;
-        root.Children.Add(hdrCombo);
+        videoRoot.Children.Add(hdrCombo);
 
         var sr = DisplayHdrInfo.DetectSuperResolutionSupport();
         var upscaleOptions = new[]
@@ -3365,15 +3573,87 @@ public sealed partial class MainWindow : Window
             }
         }
         upscaleCombo.SelectedIndex = upIdx;
-        root.Children.Add(upscaleCombo);
+        videoRoot.Children.Add(upscaleCombo);
 
-        root.Children.Add(new TextBlock
+        var alwaysFitSwitch = new ToggleSwitch { Header = "Always fit video to window by default", IsOn = _alwaysFitDefault };
+        videoRoot.Children.Add(alwaysFitSwitch);
+
+        videoRoot.Children.Add(new TextBlock
         {
-            Text = "Applies instantly (briefly reloads playback at the current time). Note: .ass/.ssa subtitles keep their embedded styling; HDR passthrough and True HDR depend on SwapChainPanel format and GPU driver support (Dolby Vision Profile 5 needs LibVLC 4.0).",
+            Text = "HDR & upscaler changes reload playback at the current time. HDR passthrough and NVIDIA RTX HDR depend on SwapChainPanel format and GPU driver support. Dolby Vision Profile 5 requires LibVLC 4.0.",
             TextWrapping = TextWrapping.Wrap,
             FontSize = 11.5,
             Opacity = 0.72
         });
+
+        // --- Tab 3: Audio ---
+        var audioRoot = new StackPanel { Spacing = 12, Padding = new Thickness(4, 10, 12, 8) };
+        audioRoot.Children.Add(new TextBlock { Text = "Audio Output", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+
+        int[] volCapValues = { 100, 125, 200 };
+        var volCapCombo = new ComboBox { Header = "Maximum volume cap", HorizontalAlignment = HorizontalAlignment.Stretch };
+        int volCapIdx = 2;
+        for (int i = 0; i < volCapValues.Length; i++)
+        {
+            string label = volCapValues[i] == 200 ? "200% (classic VLC boost)" : $"{volCapValues[i]}%";
+            volCapCombo.Items.Add(label);
+            if (volCapValues[i] == _volumeCap) volCapIdx = i;
+        }
+        volCapCombo.SelectedIndex = volCapIdx;
+        audioRoot.Children.Add(volCapCombo);
+
+        string activeDevLabel = string.IsNullOrWhiteSpace(_selectedAudioDeviceId) ? "System Default" : _selectedAudioDeviceId;
+        audioRoot.Children.Add(new TextBlock
+        {
+            Text = $"Current output device: {activeDevLabel}\nSwitch devices or stereo downmix mode anytime from the Audio menu or right-click menu.",
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 12,
+            Opacity = 0.78
+        });
+        audioRoot.Children.Add(new TextBlock
+        {
+            Text = "Planned for a future update: full Effects and Filters (Ctrl+E) and HDMI/SPDIF bitstream passthrough.",
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 11.5,
+            Opacity = 0.65
+        });
+
+        // --- Tab 4: Playback & Resume ---
+        var playRoot = new StackPanel { Spacing = 12, Padding = new Thickness(4, 10, 12, 8) };
+        playRoot.Children.Add(new TextBlock { Text = "Playback & Interface", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+
+        var resumeSwitch = new ToggleSwitch { Header = "Remember playback position (Resume banner)", IsOn = _resumeEnabled };
+        var rememberTracksSwitch = new ToggleSwitch { Header = "Remember audio & subtitle tracks per video", IsOn = _rememberTracks };
+        var denseSwitch = new ToggleSwitch { Header = "Dense Interface (compact bars & playlist)", IsOn = _isDense };
+        playRoot.Children.Add(resumeSwitch);
+        playRoot.Children.Add(rememberTracksSwitch);
+
+        int[] wheelValues = { 2, 5, 10, 15 };
+        var wheelCombo = new ComboBox { Header = "Mouse wheel seek step (on seek bar)", HorizontalAlignment = HorizontalAlignment.Stretch };
+        int wheelIdx = 1;
+        for (int i = 0; i < wheelValues.Length; i++)
+        {
+            wheelCombo.Items.Add($"{wheelValues[i]} seconds");
+            if (wheelValues[i] == _wheelSeekSec) wheelIdx = i;
+        }
+        wheelCombo.SelectedIndex = wheelIdx;
+        playRoot.Children.Add(wheelCombo);
+        playRoot.Children.Add(denseSwitch);
+
+        var clearHistoryBtn = new Button { Content = "Clear saved resume & track history" };
+        var historyStatus = new TextBlock { FontSize = 11.5, Opacity = 0.75 };
+        clearHistoryBtn.Click += (_, _) =>
+        {
+            _resumePositions.Clear();
+            _rememberedTracks.Clear();
+            _tracksRestoredForSource = null;
+            try { if (File.Exists(ResumeFilePath)) File.Delete(ResumeFilePath); } catch { }
+            try { if (File.Exists(TracksFilePath)) File.Delete(TracksFilePath); } catch { }
+            HideResumeBanner();
+            historyStatus.Text = "Saved resume positions and track choices cleared.";
+        };
+        playRoot.Children.Add(clearHistoryBtn);
+        playRoot.Children.Add(historyStatus);
 
         // Wire live preview updates
         enableSwitch.Toggled += (_, _) => { draft.Enabled = enableSwitch.IsOn; RefreshPreview(); };
@@ -3393,7 +3673,64 @@ public sealed partial class MainWindow : Window
         bgOpSlider.ValueChanged += (_, a) => { draft.BackgroundOpacity = (int)Math.Round(a.NewValue); bgOpSlider.Header = $"Background opacity: {draft.BackgroundOpacity}"; RefreshPreview(); };
         RefreshPreview();
 
-        var scroller = new ScrollViewer { Content = root, MaxHeight = 520, Padding = new Thickness(0, 0, 12, 0) };
+        var subPage = new ScrollViewer { Content = root, Padding = new Thickness(16, 4, 16, 12) };
+        var videoPage = new ScrollViewer { Content = videoRoot, Padding = new Thickness(16, 4, 16, 12), Visibility = Visibility.Collapsed };
+        var audioPage = new ScrollViewer { Content = audioRoot, Padding = new Thickness(16, 4, 16, 12), Visibility = Visibility.Collapsed };
+        var playPage = new ScrollViewer { Content = playRoot, Padding = new Thickness(16, 4, 16, 12), Visibility = Visibility.Collapsed };
+
+        var pageTitle = new TextBlock
+        {
+            Text = "Subtitles / OSD",
+            FontSize = 18,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Margin = new Thickness(16, 2, 16, 10)
+        };
+        var contentHost = new Grid();
+        contentHost.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        contentHost.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        Grid.SetRow(pageTitle, 0);
+        Grid.SetRow(subPage, 1);
+        Grid.SetRow(videoPage, 1);
+        Grid.SetRow(audioPage, 1);
+        Grid.SetRow(playPage, 1);
+        contentHost.Children.Add(pageTitle);
+        contentHost.Children.Add(subPage);
+        contentHost.Children.Add(videoPage);
+        contentHost.Children.Add(audioPage);
+        contentHost.Children.Add(playPage);
+
+        var navSub = new NavigationViewItem { Content = "Subtitles / OSD", Tag = "sub", Icon = new FontIcon { Glyph = "\uED1E" } };
+        var navVideo = new NavigationViewItem { Content = "Video & HDR", Tag = "video", Icon = new FontIcon { Glyph = "\uE714" } };
+        var navAudio = new NavigationViewItem { Content = "Audio", Tag = "audio", Icon = new FontIcon { Glyph = "\uE767" } };
+        var navPlay = new NavigationViewItem { Content = "Playback & Resume", Tag = "play", Icon = new FontIcon { Glyph = "\uE768" } };
+
+        var nav = new NavigationView
+        {
+            PaneDisplayMode = NavigationViewPaneDisplayMode.Left,
+            OpenPaneLength = 192,
+            IsPaneToggleButtonVisible = false,
+            IsBackButtonVisible = NavigationViewBackButtonVisible.Collapsed,
+            IsSettingsVisible = false,
+            Width = 680,
+            Height = 450,
+            Content = contentHost
+        };
+        nav.MenuItems.Add(navSub);
+        nav.MenuItems.Add(navVideo);
+        nav.MenuItems.Add(navAudio);
+        nav.MenuItems.Add(navPlay);
+        nav.SelectedItem = navSub;
+
+        nav.SelectionChanged += (_, args) =>
+        {
+            if (args.SelectedItem is not NavigationViewItem item) return;
+            string tag = item.Tag as string ?? "sub";
+            pageTitle.Text = item.Content?.ToString() ?? "";
+            subPage.Visibility = tag == "sub" ? Visibility.Visible : Visibility.Collapsed;
+            videoPage.Visibility = tag == "video" ? Visibility.Visible : Visibility.Collapsed;
+            audioPage.Visibility = tag == "audio" ? Visibility.Visible : Visibility.Collapsed;
+            playPage.Visibility = tag == "play" ? Visibility.Visible : Visibility.Collapsed;
+        };
 
         _isDialogOpen = true;
         SetCursorHidden(false);
@@ -3403,14 +3740,16 @@ public sealed partial class MainWindow : Window
         {
             var dlg = new ContentDialog
             {
-                Title = "Preferences — Subtitles / OSD & Video HDR",
-                Content = scroller,
+                Title = "Preferences",
+                Content = nav,
                 PrimaryButtonText = "Apply",
                 SecondaryButtonText = "Reset Defaults",
                 CloseButtonText = "Cancel",
                 DefaultButton = ContentDialogButton.Primary,
                 XamlRoot = RootGrid.XamlRoot
             };
+            dlg.Resources["ContentDialogMaxWidth"] = 780.0;
+            dlg.Resources["ContentDialogMinWidth"] = 720.0;
             res = await dlg.ShowAsync();
         }
         finally { _isDialogOpen = false; }
@@ -3418,11 +3757,26 @@ public sealed partial class MainWindow : Window
         if (res == ContentDialogResult.Secondary)
         {
             var defaults = new SubtitleSettings();
+            bool subChanged = !AreSubtitleSettingsEqual(defaults, _subSettings);
+            bool videoChanged = _d3d11HdrMode != "auto" || _d3d11UpscaleMode != "linear";
             CopySubtitleSettings(defaults, _subSettings);
             _d3d11HdrMode = "auto";
             _d3d11UpscaleMode = "linear";
+            _alwaysFitDefault = true;
+            _alwaysFitWindow = true;
+            if (_mediaPlayer != null) _mediaPlayer.Scale = 0f;
+            AlwaysFitTickIcon.Opacity = 1;
+            _volumeCap = 200;
+            _resumeEnabled = true;
+            _rememberTracks = true;
+            _wheelSeekSec = 5;
+            ApplyVolumeCap();
+            SetDense(false, showOsd: false, save: false);
             SaveSettings();
-            ReloadLibVlcWithSubtitleSettings("Preferences reset to defaults");
+            if (subChanged || videoChanged)
+                ReloadLibVlcWithSubtitleSettings("Preferences reset to defaults");
+            else
+                ShowOsd("Preferences reset to defaults");
         }
         else if (res == ContentDialogResult.Primary)
         {
@@ -3436,14 +3790,54 @@ public sealed partial class MainWindow : Window
             string newUp = upscaleCombo.SelectedIndex >= 0 && upscaleOptions[upscaleCombo.SelectedIndex].Item3
                 ? upscaleOptions[upscaleCombo.SelectedIndex].Item2
                 : "linear";
+            bool subChanged = !AreSubtitleSettingsEqual(draft, _subSettings);
             bool videoChanged = newHdr != _d3d11HdrMode || newUp != _d3d11UpscaleMode;
             _d3d11HdrMode = newHdr;
             _d3d11UpscaleMode = newUp;
+            _alwaysFitDefault = alwaysFitSwitch.IsOn;
+            if (_alwaysFitWindow != _alwaysFitDefault)
+            {
+                _alwaysFitWindow = _alwaysFitDefault;
+                AlwaysFitTickIcon.Opacity = _alwaysFitWindow ? 1 : 0;
+                if (_mediaPlayer != null) _mediaPlayer.Scale = _alwaysFitWindow ? 0f : ZoomOptions[_zoomIdx].Scale;
+            }
+            _volumeCap = volCapCombo.SelectedIndex >= 0 ? volCapValues[volCapCombo.SelectedIndex] : 200;
+            ApplyVolumeCap();
+            _resumeEnabled = resumeSwitch.IsOn;
+            if (!_resumeEnabled) HideResumeBanner();
+            _rememberTracks = rememberTracksSwitch.IsOn;
+            _wheelSeekSec = wheelCombo.SelectedIndex >= 0 ? wheelValues[wheelCombo.SelectedIndex] : 5;
+            if (denseSwitch.IsOn != _isDense) SetDense(denseSwitch.IsOn, showOsd: false, save: false);
             CopySubtitleSettings(draft, _subSettings);
             SaveSettings();
-            ReloadLibVlcWithSubtitleSettings(videoChanged ? $"Video: HDR={newHdr}, Upscale={newUp}" : null);
+            if (subChanged || videoChanged)
+                ReloadLibVlcWithSubtitleSettings(videoChanged ? $"Video: HDR={newHdr}, Upscale={newUp}" : null);
+            else
+                ShowOsd("Preferences saved");
         }
     }
+
+    private static bool AreSubtitleSettingsEqual(SubtitleSettings a, SubtitleSettings b) =>
+        a.Enabled == b.Enabled &&
+        a.AutoDetectFiles == b.AutoDetectFiles &&
+        a.PreferredLanguage == b.PreferredLanguage &&
+        a.Encoding == b.Encoding &&
+        a.FontFamily == b.FontFamily &&
+        a.RelFontSize == b.RelFontSize &&
+        a.TextScale == b.TextScale &&
+        a.Bold == b.Bold &&
+        a.FontColor == b.FontColor &&
+        a.FontOpacity == b.FontOpacity &&
+        a.OutlineThickness == b.OutlineThickness &&
+        a.OutlineColor == b.OutlineColor &&
+        a.OutlineOpacity == b.OutlineOpacity &&
+        a.ShadowEnabled == b.ShadowEnabled &&
+        a.ShadowColor == b.ShadowColor &&
+        a.ShadowOpacity == b.ShadowOpacity &&
+        a.BackgroundEnabled == b.BackgroundEnabled &&
+        a.BackgroundColor == b.BackgroundColor &&
+        a.BackgroundOpacity == b.BackgroundOpacity &&
+        a.MarginPx == b.MarginPx;
 
     private static void CopySubtitleSettings(SubtitleSettings src, SubtitleSettings dst)
     {
@@ -3520,7 +3914,7 @@ public sealed partial class MainWindow : Window
 
         double btnSize = dense ? 26 : 34;
         double iconSize = dense ? 12 : 14;
-        foreach (var btn in new Control[] { PrevBtn, StopBtn, NextBtn, FullscreenBtn, EqBtn, PlaylistBtn, LoopBtn, ShuffleBtn, MuteBtn })
+        foreach (var btn in new Control[] { PrevBtn, StopBtn, NextBtn, FullscreenBtn, PipBtn, EqBtn, PlaylistBtn, LoopBtn, ShuffleBtn, MuteBtn })
         {
             btn.Width = btnSize;
             btn.Height = btnSize;
@@ -3602,11 +3996,11 @@ public sealed partial class MainWindow : Window
     {
         if (_mediaPlayer == null) return;
 
-        PopulateTrackSub(AudioTrackMenu, _mediaPlayer.AudioTrackDescription, _mediaPlayer.AudioTrack, "AudioTrack", "No audio tracks", id => { _mediaPlayer.SetAudioTrack(id); RefreshStereoModeMenu(); if (_currentItem != null) _ = InspectAndShowFormatHudAsync(_currentItem, forceShow: true, audioTrackIdOverride: id); });
+        PopulateTrackSub(AudioTrackMenu, _mediaPlayer.AudioTrackDescription, _mediaPlayer.AudioTrack, "AudioTrack", "No audio tracks", id => { _mediaPlayer.SetAudioTrack(id); RecordCurrentTracks(audioIdOverride: id); RefreshStereoModeMenu(); if (_currentItem != null) _ = InspectAndShowFormatHudAsync(_currentItem, forceShow: true, audioTrackIdOverride: id); });
         AudioTrackMenu.IsEnabled = _mediaPlayer.Media != null && _currentItem != null && _mediaPlayer.AudioTrackDescription.Length > 0;
         RefreshStereoModeMenu();
-        PopulateTrackSub(VideoTrackMenu, _mediaPlayer.VideoTrackDescription, _mediaPlayer.VideoTrack, "VideoTrack", "No video tracks", id => _mediaPlayer.SetVideoTrack(id));
-        PopulateTrackSub(SubTrackMenu, _mediaPlayer.SpuDescription, _mediaPlayer.Spu, "SubTrack", "No subtitles", id => _mediaPlayer.SetSpu(id));
+        PopulateTrackSub(VideoTrackMenu, _mediaPlayer.VideoTrackDescription, _videoTrackDisabled ? -1 : _mediaPlayer.VideoTrack, "VideoTrack", "No video tracks", ApplyVideoTrack);
+        PopulateTrackSub(SubTrackMenu, _mediaPlayer.SpuDescription, _mediaPlayer.Spu, "SubTrack", "No subtitles", id => { _mediaPlayer.SetSpu(id); RecordCurrentTracks(subIdOverride: id); });
         RefreshTitleChapterMenus();
         UpdatePlaybackMenuStates();
     }
@@ -4297,7 +4691,13 @@ public sealed partial class MainWindow : Window
         bool shift = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
         bool alt   = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Menu).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
 
-        // Let Ctrl+... MenuBar accelerators handle themselves cleanly (except Left/Right seek & V clipboard open)
+        // Let Ctrl+... MenuBar accelerators handle themselves cleanly (except Left/Right seek, V clipboard open, Ctrl+Shift+P PiP)
+        if (ctrl && shift && !alt && e.Key == VirtualKey.P)
+        {
+            SetPipMode(!_isPipMode);
+            e.Handled = true;
+            return;
+        }
         if (ctrl && e.Key is not (VirtualKey.Left or VirtualKey.Right or VirtualKey.V)) return;
         if (ctrl && e.Key == VirtualKey.V && !shift && !alt)
         {
@@ -4334,6 +4734,7 @@ public sealed partial class MainWindow : Window
             case VirtualKey.N when !shift && !alt: Next_Click(sender, e); e.Handled = true; break;
             case VirtualKey.M when !shift && !alt: Mute_Click(sender, e); e.Handled = true; break;
             case VirtualKey.F when !shift && !alt: SetFullscreen(!_isFullscreen); e.Handled = true; break;
+            case VirtualKey.Escape when _isPipMode && !ctrl && !alt: SetPipMode(false); e.Handled = true; break;
             case VirtualKey.Escape when _isFullscreen && !ctrl && !alt: SetFullscreen(false); e.Handled = true; break;
             case VirtualKey.Right:
                 SeekRelative(ctrl && alt ? 300_000 : (ctrl ? 60_000 : (shift ? 5_000 : 10_000)));
@@ -4403,7 +4804,7 @@ public sealed partial class MainWindow : Window
 
     private void SaveCurrentResumePosition(bool writeDisk)
     {
-        if (_currentItem == null || _mediaPlayer == null) return;
+        if (!_resumeEnabled || _currentItem == null || _mediaPlayer == null) return;
         long timeMs = _mediaPlayer.Time;
         long lenMs = _mediaPlayer.Length;
         if (lenMs <= 0) return;
@@ -4426,7 +4827,7 @@ public sealed partial class MainWindow : Window
 
     private void MaybeShowPendingResume(long lengthMs)
     {
-        if (_reloadingEngine || _currentItem == null || _pendingResumeSource != _currentItem.Source) return;
+        if (!_resumeEnabled || _reloadingEngine || _currentItem == null || _pendingResumeSource != _currentItem.Source) return;
         long target = _pendingResumeMs;
         if (lengthMs <= 0 || target <= 60_000 || target >= lengthMs * 0.95)
         {
@@ -4522,7 +4923,9 @@ public sealed partial class MainWindow : Window
     {
         if (TopRightHud == null) return;
         float x = _isPlaylistOpen ? -(float)(PlaylistPaneBorder.Width + 12) : 0f;
-        float y = (ResumeBanner != null && ResumeBanner.Opacity > 0) ? 42f : 0f;
+        float y = _isPipMode
+            ? ((MiniPlayerOverlay != null && MiniPlayerOverlay.Opacity > 0) ? 40f : 0f)
+            : ((ResumeBanner != null && ResumeBanner.Opacity > 0) ? 42f : 0f);
         TopRightHud.Translation = new Vector3(x, y, 0f);
         UpdateOsdOffsetForFormatHud();
     }
@@ -4534,6 +4937,22 @@ public sealed partial class MainWindow : Window
             OsdBadge.Translation = new Vector3(0f, (float)FormatHudPanel.ActualHeight + 8f, 0f);
         else
             OsdBadge.Translation = Vector3.Zero;
+    }
+
+    private void ApplyVideoTrack(int id)
+    {
+        _videoTrackDisabled = (id == -1);
+        _mediaPlayer?.SetVideoTrack(id);
+        if (_videoTrackDisabled)
+        {
+            ClearAudioArtwork();
+            ShowIdleScreen(string.IsNullOrEmpty(_activeVisualization));
+        }
+        else if ((_mediaPlayer?.VideoTrackCount ?? 0) > 0 && _mediaPlayer?.IsPlaying == true)
+        {
+            ShowIdleScreen(false);
+        }
+        RefreshAllDynamicMenus();
     }
 
     private async Task InspectAndShowFormatHudAsync(PlaylistItem item, bool forceShow, int? audioTrackIdOverride = null)
@@ -4571,7 +4990,7 @@ public sealed partial class MainWindow : Window
         _formatHudShownForSource = source;
 
         // 1. Video dynamic range section (DOLBY VISION / HDR10 / HLG / SDR + live Windows HDR & upscaler state)
-        bool hasVideo = _mediaPlayer.VideoTrackCount > 0 && string.IsNullOrEmpty(_activeVisualization);
+        bool hasVideo = !_videoTrackDisabled && _mediaPlayer.VideoTrackCount > 0 && string.IsNullOrEmpty(_activeVisualization);
         bool? monitorHdrOn = hasVideo ? DisplayHdrInfo.IsWindowMonitorHdrEnabled(_hwnd) : null;
         bool hdrOutputActive = monitorHdrOn == true;
         var upscale = hasVideo ? ComputeUpscaleStatus() : default;
@@ -4607,14 +5026,14 @@ public sealed partial class MainWindow : Window
             if (!string.IsNullOrEmpty(scaleNote)) parts.Add(scaleNote);
             HdrBadgeSub.Text = string.Join(" · ", parts);
             HdrBadgeSub.Visibility = parts.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-            FormatHudPanel.BorderBrush = new SolidColorBrush(autoHdr
-                ? ColorHelper.FromArgb(200, 224, 177, 90)
-                : ColorHelper.FromArgb(72, 255, 255, 255));
+            FormatHudPanel.BorderBrush = autoHdr
+                ? new SolidColorBrush(ColorHelper.FromArgb(200, 224, 177, 90))
+                : (GetThemeBrush("CardStrokeColorDefaultBrush") ?? new SolidColorBrush(ColorHelper.FromArgb(72, 255, 255, 255)));
             HdrBadge.Visibility = Visibility.Visible;
         }
         else
         {
-            FormatHudPanel.BorderBrush = new SolidColorBrush(ColorHelper.FromArgb(72, 255, 255, 255));
+            FormatHudPanel.BorderBrush = GetThemeBrush("CardStrokeColorDefaultBrush") ?? new SolidColorBrush(ColorHelper.FromArgb(72, 255, 255, 255));
             HdrBadge.Visibility = Visibility.Collapsed;
         }
 
@@ -4712,6 +5131,755 @@ public sealed partial class MainWindow : Window
 
     private void ResumeDismiss_Click(object sender, RoutedEventArgs e) => HideResumeBanner();
 
+    // ==================== TASKBAR THUMBNAIL BUTTON STATE ====================
+    private void UpdateBridgeState(bool playing)
+    {
+        bool hasPlaylist = _allItems.Count > 0;
+        _mediaBridge?.UpdatePlaybackState(playing, hasPlaylist);
+        if (MiniPlayPauseIcon != null)
+            MiniPlayPauseIcon.Glyph = playing ? "\uE769" : "\uE768";
+    }
+
+    // ==================== FEATURE 2: SEEK-BAR HOVER PREVIEW & CHAPTER TICKS ====================
+    private void ChapterTicksCanvas_SizeChanged(object sender, SizeChangedEventArgs e) => DrawChapterTicks();
+
+    private void RebuildChapterTicks()
+    {
+        try
+        {
+            if (_mediaPlayer != null && _mediaPlayer.Length > 0 && _mediaPlayer.ChapterCount > 0)
+            {
+                int titleIdx = _mediaPlayer.Title >= 0 ? _mediaPlayer.Title : 0;
+                _chapters = _mediaPlayer.FullChapterDescriptions(titleIdx);
+            }
+            else
+            {
+                _chapters = null;
+            }
+        }
+        catch { _chapters = null; }
+        DrawChapterTicks();
+    }
+
+    private void DrawChapterTicks()
+    {
+        if (ChapterTicksCanvas == null) return;
+        ChapterTicksCanvas.Children.Clear();
+        long len = _mediaPlayer?.Length ?? 0;
+        double w = ChapterTicksCanvas.ActualWidth;
+        if (_chapters == null || len <= 0 || w <= 4) return;
+        double h = ChapterTicksCanvas.ActualHeight > 0 ? ChapterTicksCanvas.ActualHeight : 12;
+        var tickBrush = new SolidColorBrush(ColorHelper.FromArgb(190, 255, 255, 255));
+        foreach (var ch in _chapters)
+        {
+            if (ch.TimeOffset <= 0 || ch.TimeOffset >= len) continue;
+            double x = Math.Clamp((double)ch.TimeOffset / len * w, 0, w - 2);
+            var rect = new Microsoft.UI.Xaml.Shapes.Rectangle
+            {
+                Width = 2,
+                Height = 8,
+                RadiusX = 1,
+                RadiusY = 1,
+                Fill = tickBrush
+            };
+            Canvas.SetLeft(rect, x - 1);
+            Canvas.SetTop(rect, (h - 8) / 2.0);
+            ChapterTicksCanvas.Children.Add(rect);
+        }
+    }
+
+    private void SeekSlider_PointerMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (_isPipMode || _mediaPlayer == null || _mediaPlayer.Length <= 0 || SeekSlider.ActualWidth <= 20)
+        {
+            HideSeekPreview();
+            return;
+        }
+
+        var pos = e.GetCurrentPoint(SeekSlider).Position;
+        double ratio = Math.Clamp((pos.X - 10.0) / Math.Max(1.0, SeekSlider.ActualWidth - 20.0), 0.0, 1.0);
+        long posMs = (long)Math.Round(ratio * _mediaPlayer.Length);
+
+        SeekPreviewTime.Text = FormatTime(posMs);
+        string? chapterName = null;
+        if (_chapters != null)
+        {
+            foreach (var ch in _chapters)
+            {
+                if (ch.TimeOffset <= posMs && !string.IsNullOrWhiteSpace(ch.Name))
+                    chapterName = ch.Name;
+            }
+        }
+        if (!string.IsNullOrWhiteSpace(chapterName))
+        {
+            SeekPreviewChapter.Text = chapterName;
+            SeekPreviewChapter.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            SeekPreviewChapter.Visibility = Visibility.Collapsed;
+        }
+
+        bool canThumb = !_currentIsAudioOnly && !_videoTrackDisabled && _currentItem != null
+                        && !_currentItem.IsNetworkUri && File.Exists(_currentItem.Source);
+        if (!canThumb)
+        {
+            SeekPreviewImageHost.Visibility = Visibility.Collapsed;
+            SeekPreviewImage.Source = null;
+        }
+
+        double xInHost = SeekSlider.TransformToVisual(VideoHost).TransformPoint(new Windows.Foundation.Point(pos.X, 0)).X;
+        _lastSeekHoverXInHost = xInHost;
+        PositionSeekPreviewCard(xInHost, canThumb);
+        SeekPreviewCard.Opacity = 1;
+
+        _isHoveringSeek = true;
+        if (canThumb && _currentItem != null && _thumbProvider != null)
+        {
+            long bucket = SeekThumbnailProvider.GetBucket(posMs, _mediaPlayer.Length);
+            if (_thumbProvider.TryGetCached(_currentItem.Source, posMs, _mediaPlayer.Length, out var cached))
+            {
+                if (_shownThumbBucket != bucket)
+                    RenderSeekThumbnail(cached, force: true);
+            }
+            else
+            {
+                _thumbProvider.RequestFrame(_currentItem.Source, posMs, _mediaPlayer.Length, GetActiveVideoDisplayAspect());
+            }
+        }
+    }
+
+    private double GetActiveVideoDisplayAspect()
+    {
+        try
+        {
+            if (_mediaPlayer?.Media?.Tracks != null)
+            {
+                int activeVidId = _mediaPlayer.VideoTrack;
+                foreach (var tr in _mediaPlayer.Media.Tracks)
+                {
+                    if (tr.TrackType != TrackType.Video) continue;
+                    if (activeVidId <= 0 || tr.Id == activeVidId)
+                    {
+                        uint w = tr.Data.Video.Width;
+                        uint h = tr.Data.Video.Height;
+                        uint sarN = tr.Data.Video.SarNum > 0 ? tr.Data.Video.SarNum : 1;
+                        uint sarD = tr.Data.Video.SarDen > 0 ? tr.Data.Video.SarDen : 1;
+                        if (w > 0 && h > 0) return ((double)w * sarN) / ((double)h * sarD);
+                    }
+                }
+            }
+        }
+        catch { }
+        return 16.0 / 9.0;
+    }
+
+    private void PositionSeekPreviewCard(double xInHost, bool expectThumb)
+    {
+        double cardW = SeekPreviewCard.ActualWidth > 0 ? SeekPreviewCard.ActualWidth : (expectThumb ? 194 : 68);
+        double left = Math.Clamp(xInHost - cardW / 2.0, 8, Math.Max(8, VideoHost.ActualWidth - cardW - 8));
+        double bottom = _isFullscreen
+            ? Math.Max(12, ControlBar.ActualHeight + (_isDense ? 22 : 32))
+            : 10;
+        SeekPreviewCard.Margin = new Thickness(left, 0, 0, bottom);
+    }
+
+    private void RenderSeekThumbnail(SeekThumbnailProvider.ThumbFrame frame, bool force = false)
+    {
+        if (_isDisposed || !_isHoveringSeek || _currentItem?.Source != frame.Source) return;
+        try
+        {
+            if (_seekPreviewBitmap == null || _seekPreviewBmpW != frame.Width || _seekPreviewBmpH != frame.Height)
+            {
+                _seekPreviewBmpW = frame.Width;
+                _seekPreviewBmpH = frame.Height;
+                _seekPreviewBitmap = new WriteableBitmap(frame.Width, frame.Height);
+                SeekPreviewImage.Source = _seekPreviewBitmap;
+            }
+            using (var stream = _seekPreviewBitmap.PixelBuffer.AsStream())
+            {
+                stream.Seek(0, SeekOrigin.Begin);
+                stream.Write(frame.Bgra, 0, frame.Bgra.Length);
+            }
+            _seekPreviewBitmap.Invalidate();
+            _shownThumbBucket = frame.Bucket;
+
+            bool wasCollapsed = SeekPreviewImageHost.Visibility != Visibility.Visible;
+            SeekPreviewImageHost.Visibility = Visibility.Visible;
+            if (wasCollapsed)
+            {
+                SeekPreviewCard.UpdateLayout();
+                PositionSeekPreviewCard(_lastSeekHoverXInHost, expectThumb: true);
+            }
+        }
+        catch { }
+    }
+
+    private void SeekSlider_PointerExited(object sender, PointerRoutedEventArgs e) => HideSeekPreview();
+
+    private void HideSeekPreview(bool resetImage = false)
+    {
+        _isHoveringSeek = false;
+        if (SeekPreviewCard != null) SeekPreviewCard.Opacity = 0;
+        if (resetImage)
+        {
+            _shownThumbBucket = -1;
+            _seekPreviewBitmap = null;
+            _seekPreviewBmpW = 0;
+            _seekPreviewBmpH = 0;
+            if (SeekPreviewImage != null) SeekPreviewImage.Source = null;
+            if (SeekPreviewImageHost != null) SeekPreviewImageHost.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    // ==================== FEATURE 3: REMEMBER AUDIO & SUBTITLE TRACKS ====================
+    private void LoadRememberedTracks()
+    {
+        _rememberedTracks.Clear();
+        try
+        {
+            if (!File.Exists(TracksFilePath)) return;
+            foreach (string line in File.ReadAllLines(TracksFilePath))
+            {
+                var parts = line.Split('\t', 3);
+                if (parts.Length < 3) continue;
+                if (int.TryParse(parts[0], out int aId) && int.TryParse(parts[1], out int sId) && !string.IsNullOrWhiteSpace(parts[2]))
+                    _rememberedTracks[parts[2]] = (aId, sId);
+            }
+        }
+        catch { }
+    }
+
+    private void SaveRememberedTracks()
+    {
+        try
+        {
+            var lines = _rememberedTracks.Select(kv => $"{kv.Value.AudioId}\t{kv.Value.SubId}\t{kv.Key}");
+            File.WriteAllLines(TracksFilePath, lines);
+        }
+        catch { }
+    }
+
+    private void RecordCurrentTracks(int? audioIdOverride = null, int? subIdOverride = null)
+    {
+        if (!_rememberTracks || _currentItem == null || _mediaPlayer == null) return;
+        string src = _currentItem.Source;
+        bool had = _rememberedTracks.TryGetValue(src, out var cur);
+        int a = audioIdOverride ?? (had ? cur.AudioId : -2);
+        int s = subIdOverride ?? (had ? cur.SubId : -2);
+        _rememberedTracks[src] = (a, s);
+        SaveRememberedTracks();
+    }
+
+    private void TryRestoreRememberedTracks()
+    {
+        if (!_rememberTracks || _reloadingEngine || _currentItem == null || _mediaPlayer == null) return;
+        string src = _currentItem.Source;
+        if (_tracksRestoredForSource == src) return;
+        if (!_rememberedTracks.TryGetValue(src, out var saved))
+        {
+            _tracksRestoredForSource = src;
+            return;
+        }
+
+        var audioTracks = _mediaPlayer.AudioTrackDescription;
+        var subTracks = _mediaPlayer.SpuDescription;
+        if ((audioTracks == null || audioTracks.Length == 0) && (subTracks == null || subTracks.Length == 0))
+            return;
+
+        _tracksRestoredForSource = src;
+        if (saved.AudioId >= -1 && audioTracks != null && audioTracks.Any(t => t.Id == saved.AudioId) && _mediaPlayer.AudioTrack != saved.AudioId)
+        {
+            _mediaPlayer.SetAudioTrack(saved.AudioId);
+            _ = InspectAndShowFormatHudAsync(_currentItem, forceShow: false, audioTrackIdOverride: saved.AudioId);
+        }
+        if (saved.SubId >= -1 && subTracks != null && subTracks.Any(t => t.Id == saved.SubId) && _mediaPlayer.Spu != saved.SubId)
+        {
+            _mediaPlayer.SetSpu(saved.SubId);
+        }
+    }
+
+    // ==================== FEATURE 5: MINI PLAYER / PICTURE-IN-PICTURE ====================
+    private void TogglePip_Click(object sender, RoutedEventArgs e) => SetPipMode(!_isPipMode);
+
+    private void SetMiniPlayerOverlayVisible(bool visible)
+    {
+        if (MiniPlayerOverlay == null) return;
+        MiniPlayerOverlay.Opacity = visible ? 1 : 0;
+        MiniPlayerOverlay.IsHitTestVisible = visible;
+        UpdateTopRightHudTranslation();
+    }
+
+    private void SetPipMode(bool enable)
+    {
+        if (_isPipMode == enable) return;
+        if (enable && _isFullscreen) SetFullscreen(false);
+
+        _isPipMode = enable;
+        if (PipBtn != null) PipBtn.IsChecked = enable;
+        HideSeekPreview();
+
+        if (enable)
+        {
+            _prePipWasMaximized = _overlappedPresenter?.State == OverlappedPresenterState.Maximized;
+            _prePipWasResizable = _overlappedPresenter?.IsResizable ?? true;
+            _prePipWasPlaylistOpen = _isPlaylistOpen;
+            _prePipWasMinimal = _isMinimal;
+            if (_prePipWasMaximized) _overlappedPresenter?.Restore();
+            _prePipPos = _appWindow.Position;
+            _prePipSize = _appWindow.Size;
+
+            // Drop Mica backdrop & switch RootGrid to black so Light-mode frame can never leak a white line at the top
+            _windowBackdrop ??= SystemBackdrop;
+            SystemBackdrop = null;
+            ExtendsContentIntoTitleBar = false;
+            RootGrid.Background = _blackBrush;
+            TitleBarRow.Height = new GridLength(0);
+            AppTitleBar.Visibility = Visibility.Collapsed;
+            MenuBarHost.Visibility = Visibility.Collapsed;
+            Grid.SetRow(StageContainer, 0);
+            Grid.SetRowSpan(StageContainer, 3);
+            if (_prePipWasPlaylistOpen) SetPlaylistOpen(false, animate: false);
+            DockedBarRow.Height = new GridLength(0);
+            ControlBar.Visibility = Visibility.Collapsed;
+            TopRightHud.Margin = new Thickness(10);
+            ApplyResumeBannerMode(pip: true);
+            UpdateTopRightHudTranslation();
+
+            // Strip native Win32 frame styles + set DWMWA_COLOR_NONE so zero white pixels appear on any side
+            if (_overlappedPresenter != null)
+            {
+                _overlappedPresenter.IsResizable = false;
+                _overlappedPresenter.SetBorderAndTitleBar(false, false);
+                _overlappedPresenter.IsAlwaysOnTop = true;
+            }
+            _savedPipStyle = GetWindowLongPtr(_hwnd, GWL_STYLE);
+            long framelessStyle = _savedPipStyle.ToInt64() & ~(WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME);
+            SetWindowLongPtr(_hwnd, GWL_STYLE, (IntPtr)framelessStyle);
+            SetWindowPos(_hwnd, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+            SetDwmPipBorder(true);
+
+            var area = DisplayArea.GetFromWindowId(_appWindow.Id, DisplayAreaFallback.Primary);
+            double dpi = RootGrid.XamlRoot?.RasterizationScale ?? 1.0;
+            double dar = GetActiveVideoDisplayAspect();
+            int w = (int)Math.Round(420 * dpi);
+            int h = (int)Math.Round(w / dar);
+            int minW = (int)Math.Round(280 * dpi);
+            int minH = (int)Math.Round(158 * dpi);
+            if (h < minH) { h = minH; w = (int)Math.Round(h * dar); }
+            int maxH = (int)Math.Round(area.WorkArea.Height * 0.65);
+            if (h > maxH) { h = maxH; w = (int)Math.Round(h * dar); }
+            if (w < minW) { w = minW; h = (int)Math.Round(w / dar); }
+            _appWindow.MoveAndResize(new RectInt32(
+                area.WorkArea.X + area.WorkArea.Width - w - 16,
+                area.WorkArea.Y + area.WorkArea.Height - h - 16,
+                w, h));
+
+            MiniPlayerTitle.Text = _activeWindowVideoTitle ?? "VLC media player";
+            MiniPlayPauseIcon.Glyph = _mediaPlayer?.IsPlaying == true ? "\uE769" : "\uE768";
+            long curLen = _mediaPlayer?.Length ?? 0;
+            long curTime = _mediaPlayer?.Time ?? 0;
+            _updatingSeekFromVlc = true;
+            if (MiniPlayerSeekSlider != null)
+                MiniPlayerSeekSlider.Value = curLen > 0 ? Math.Clamp((double)curTime / curLen * 1000.0, 0, 1000) : 0;
+            _updatingSeekFromVlc = false;
+            if (MiniElapsedText != null) MiniElapsedText.Text = FormatTime(curTime);
+            UpdateDurationText(curTime, curLen);
+            MiniPlayerOverlay.Visibility = Visibility.Visible;
+            MiniPlayerResizeLayer.Visibility = Visibility.Visible;
+            EnsurePipResizeCursors();
+            SetMiniPlayerOverlayVisible(true);
+            _pipHideTimer.Stop();
+            _pipHideTimer.Start();
+            SetCursorHidden(false);
+        }
+        else
+        {
+            _pipHideTimer.Stop();
+            _pipDragging = false;
+            _pipResizeEdge = null;
+            SetMiniPlayerOverlayVisible(false);
+            MiniPlayerOverlay.Visibility = Visibility.Collapsed;
+            MiniPlayerResizeLayer.Visibility = Visibility.Collapsed;
+            TopRightHud.Margin = new Thickness(16);
+            ApplyResumeBannerMode(pip: false);
+            UpdateTopRightHudTranslation();
+            ControlBar.Visibility = Visibility.Visible;
+            DockedBarRow.Height = GridLength.Auto;
+            Grid.SetRow(StageContainer, 2);
+            Grid.SetRowSpan(StageContainer, 1);
+            TitleBarRow.Height = new GridLength(_isDense ? 30 : 36);
+            AppTitleBar.Visibility = Visibility.Visible;
+            MenuBarHost.Visibility = _prePipWasMinimal ? Visibility.Collapsed : Visibility.Visible;
+
+            if (_savedPipStyle != IntPtr.Zero)
+            {
+                SetWindowLongPtr(_hwnd, GWL_STYLE, _savedPipStyle);
+                SetWindowPos(_hwnd, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+                _savedPipStyle = IntPtr.Zero;
+            }
+            SetDwmPipBorder(false);
+            if (_overlappedPresenter != null)
+            {
+                _overlappedPresenter.SetBorderAndTitleBar(true, true);
+                _overlappedPresenter.IsResizable = _prePipWasResizable;
+                _overlappedPresenter.IsAlwaysOnTop = _isAlwaysOnTop;
+            }
+            RootGrid.Background = _transparentBrush;
+            if (_windowBackdrop != null)
+                SystemBackdrop = _windowBackdrop;
+            ExtendsContentIntoTitleBar = true;
+            SetTitleBar(AppTitleBar);
+            UpdateTitleBarInsets();
+
+            _appWindow.MoveAndResize(new RectInt32(
+                _prePipPos.X, _prePipPos.Y,
+                Math.Max(320, _prePipSize.Width), Math.Max(200, _prePipSize.Height)));
+            if (_prePipWasMaximized) _overlappedPresenter?.Maximize();
+            if (_prePipWasPlaylistOpen) SetPlaylistOpen(true, animate: false);
+        }
+    }
+
+    private void ApplyResumeBannerMode(bool pip)
+    {
+        if (ResumeBanner == null) return;
+        if (pip)
+        {
+            ResumeBanner.HorizontalAlignment = HorizontalAlignment.Center;
+            ResumeBanner.Margin = new Thickness(10, 48, 10, 0);
+            ResumeBanner.CornerRadius = new CornerRadius(10);
+            ResumeBanner.BorderThickness = new Thickness(1);
+            ResumeBanner.BorderBrush = GetThemeBrush("CardStrokeColorDefaultBrush");
+            ResumeBanner.Background = GetThemeBrush("FullscreenControlBarBrush");
+            ResumeBanner.Padding = new Thickness(10, 4, 6, 4);
+            Canvas.SetZIndex(ResumeBanner, 31);
+            ResumePromptText.Text = "Resume?";
+            ResumePromptText.FontSize = 11.5;
+            ResumeTimeHint.FontSize = 11.5;
+        }
+        else
+        {
+            ResumeBanner.HorizontalAlignment = HorizontalAlignment.Stretch;
+            ResumeBanner.Margin = new Thickness(0);
+            ResumeBanner.CornerRadius = new CornerRadius(0);
+            ResumeBanner.BorderThickness = new Thickness(0, 0, 0, 1);
+            ResumeBanner.BorderBrush = GetThemeBrush("DividerStrokeColorDefaultBrush");
+            ResumeBanner.Background = GetThemeBrush("TransportBarAcrylicBrush");
+            ResumeBanner.Padding = new Thickness(12, 5, 12, 5);
+            Canvas.SetZIndex(ResumeBanner, 20);
+            ResumePromptText.Text = "Do you want to restart the playback where left off?";
+            ResumePromptText.FontSize = 12.5;
+            ResumeTimeHint.FontSize = 12;
+        }
+    }
+
+    private void SetDwmPipBorder(bool pip)
+    {
+        if (pip && _savedFrameBorderThickness < 0)
+        {
+            if (DwmGetWindowAttribute(_hwnd, DWMWA_VISIBLE_FRAME_BORDER_THICKNESS, out int cur, sizeof(int)) == 0 && cur >= 0)
+                _savedFrameBorderThickness = cur;
+        }
+        int border = unchecked((int)(pip ? DWMWA_COLOR_NONE : DWMWA_COLOR_DEFAULT));
+        int corner = (int)(pip ? 2 : DWMWCP_DEFAULT); // 2 = DWMWCP_ROUND
+        int dark = pip ? 1 : (RootGrid.ActualTheme == ElementTheme.Dark ? 1 : 0);
+        int thickness = pip ? 0 : (_savedFrameBorderThickness >= 0 ? _savedFrameBorderThickness : 1);
+        DwmSetWindowAttribute(_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
+        DwmSetWindowAttribute(_hwnd, DWMWA_BORDER_COLOR, ref border, sizeof(int));
+        DwmSetWindowAttribute(_hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref corner, sizeof(int));
+        DwmSetWindowAttribute(_hwnd, DWMWA_VISIBLE_FRAME_BORDER_THICKNESS, ref thickness, sizeof(int));
+    }
+
+    private void EnsurePipResizeCursors()
+    {
+        if (_pipResizeCursorsSet || ProtectedCursorProp == null) return;
+        _pipResizeCursorsSet = true;
+        try
+        {
+            var we = InputSystemCursor.Create(InputSystemCursorShape.SizeWestEast);
+            var ns = InputSystemCursor.Create(InputSystemCursorShape.SizeNorthSouth);
+            var nwse = InputSystemCursor.Create(InputSystemCursorShape.SizeNorthwestSoutheast);
+            var nesw = InputSystemCursor.Create(InputSystemCursorShape.SizeNortheastSouthwest);
+            ProtectedCursorProp.SetValue(PipEdgeLeft, we);
+            ProtectedCursorProp.SetValue(PipEdgeRight, we);
+            ProtectedCursorProp.SetValue(PipEdgeTop, ns);
+            ProtectedCursorProp.SetValue(PipEdgeBottom, ns);
+            ProtectedCursorProp.SetValue(PipCornerTL, nwse);
+            ProtectedCursorProp.SetValue(MiniPlayerCornerGrip, nwse);
+            ProtectedCursorProp.SetValue(PipCornerTR, nesw);
+            ProtectedCursorProp.SetValue(PipCornerBL, nesw);
+        }
+        catch { }
+    }
+
+    private void PipResize_PointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_isPipMode || sender is not FrameworkElement el || el.Tag is not string edge) return;
+        if (!e.GetCurrentPoint(el).Properties.IsLeftButtonPressed) return;
+        _pipResizeEdge = edge;
+        GetCursorPos(out _pipResizeStartCursor);
+        _pipResizeStartPos = _appWindow.Position;
+        _pipResizeStartSize = _appWindow.Size;
+        el.CapturePointer(e.Pointer);
+        _pipHideTimer.Stop();
+        e.Handled = true;
+    }
+
+    private void PipResize_PointerMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_isPipMode || string.IsNullOrEmpty(_pipResizeEdge)) return;
+        if (!GetCursorPos(out var cur)) return;
+
+        double dpi = RootGrid.XamlRoot?.RasterizationScale ?? 1.0;
+        double dar = GetActiveVideoDisplayAspect();
+        int minW = (int)Math.Round(280 * dpi);
+        int minH = (int)Math.Round(158 * dpi);
+        var area = DisplayArea.GetFromWindowId(_appWindow.Id, DisplayAreaFallback.Primary);
+        int maxW = Math.Max(minW, area.WorkArea.Width - 16);
+        int maxH = Math.Max(minH, area.WorkArea.Height - 16);
+
+        int dx = cur.X - _pipResizeStartCursor.X;
+        int dy = cur.Y - _pipResizeStartCursor.Y;
+        int startX = _pipResizeStartPos.X;
+        int startY = _pipResizeStartPos.Y;
+        int startW = _pipResizeStartSize.Width;
+        int startH = _pipResizeStartSize.Height;
+
+        int w = startW;
+        int h = startH;
+
+        bool hasL = _pipResizeEdge.Contains('L');
+        bool hasR = _pipResizeEdge.Contains('R');
+        bool hasT = _pipResizeEdge.Contains('T');
+        bool hasB = _pipResizeEdge.Contains('B');
+
+        // Lock resizing to the active video's exact aspect ratio so no black bars appear
+        if ((hasL || hasR) && !(hasT || hasB))
+        {
+            w = startW + (hasR ? dx : -dx);
+            h = (int)Math.Round(w / dar);
+        }
+        else if ((hasT || hasB) && !(hasL || hasR))
+        {
+            h = startH + (hasB ? dy : -dy);
+            w = (int)Math.Round(h * dar);
+        }
+        else
+        {
+            int dw = hasR ? dx : -dx;
+            int dh = hasB ? dy : -dy;
+            if (Math.Abs(dw) >= Math.Abs(dh * dar))
+            {
+                w = startW + dw;
+                h = (int)Math.Round(w / dar);
+            }
+            else
+            {
+                h = startH + dh;
+                w = (int)Math.Round(h * dar);
+            }
+        }
+
+        // Clamp min and max while preserving exact aspect ratio
+        if (w < minW) { w = minW; h = (int)Math.Round(w / dar); }
+        if (h < minH) { h = minH; w = (int)Math.Round(h * dar); }
+        if (w > maxW) { w = maxW; h = (int)Math.Round(w / dar); }
+        if (h > maxH) { h = maxH; w = (int)Math.Round(h * dar); }
+
+        int x = hasL ? startX + (startW - w) : startX;
+        int y = hasT ? startY + (startH - h) : startY;
+
+        _appWindow.MoveAndResize(new RectInt32(x, y, w, h));
+        e.Handled = true;
+    }
+
+    private void PipResize_PointerReleased(object sender, PointerRoutedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(_pipResizeEdge)) return;
+        _pipResizeEdge = null;
+        if (sender is FrameworkElement el) el.ReleasePointerCapture(e.Pointer);
+        if (_isPipMode)
+        {
+            _pipHideTimer.Stop();
+            _pipHideTimer.Start();
+        }
+        e.Handled = true;
+    }
+
+    private void MiniSeekSlider_PointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        _isMiniSeeking = true;
+        _pipHideTimer.Stop();
+    }
+    private void MiniSeekSlider_PointerReleased(object sender, PointerRoutedEventArgs e) => CommitMiniSeek();
+    private void MiniSeekSlider_PointerCaptureLost(object sender, PointerRoutedEventArgs e) => CommitMiniSeek();
+    private void MiniSeekSlider_ManipulationStarted(object sender, ManipulationStartedRoutedEventArgs e)
+    {
+        _isMiniSeeking = true;
+        _pipHideTimer.Stop();
+    }
+    private void MiniSeekSlider_ManipulationCompleted(object sender, ManipulationCompletedRoutedEventArgs e) => CommitMiniSeek();
+
+    private void MiniSeekSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (_updatingSeekFromVlc || _mediaPlayer == null || _mediaPlayer.Length <= 0) return;
+        long targetMs = (long)(e.NewValue / 1000.0 * _mediaPlayer.Length);
+        if (MiniElapsedText != null) MiniElapsedText.Text = FormatTime(targetMs);
+        if (_showRemainingTime) UpdateDurationText(targetMs, _mediaPlayer.Length);
+        if (!_isMiniSeeking && Math.Abs(e.NewValue - e.OldValue) > 6)
+            _mediaPlayer.Time = targetMs;
+    }
+
+    private void CommitMiniSeek()
+    {
+        if (!_isMiniSeeking) return;
+        _isMiniSeeking = false;
+        if (_mediaPlayer != null && _mediaPlayer.Length > 0 && MiniPlayerSeekSlider != null)
+            _mediaPlayer.Time = (long)(MiniPlayerSeekSlider.Value / 1000.0 * _mediaPlayer.Length);
+        if (_isPipMode)
+        {
+            _pipHideTimer.Stop();
+            _pipHideTimer.Start();
+        }
+    }
+
+    private void MiniPlayerDrag_PointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_isPipMode || !e.GetCurrentPoint(MiniPlayerTopBar).Properties.IsLeftButtonPressed) return;
+        _pipDragging = true;
+        GetCursorPos(out _pipDragStartCursor);
+        _pipDragStartPos = _appWindow.Position;
+        MiniPlayerTopBar.CapturePointer(e.Pointer);
+        _pipHideTimer.Stop();
+        e.Handled = true;
+    }
+
+    private void MiniPlayerDrag_PointerMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_pipDragging || !_isPipMode) return;
+        if (GetCursorPos(out var cur))
+        {
+            _appWindow.Move(new PointInt32(
+                _pipDragStartPos.X + (cur.X - _pipDragStartCursor.X),
+                _pipDragStartPos.Y + (cur.Y - _pipDragStartCursor.Y)));
+        }
+        e.Handled = true;
+    }
+
+    private void MiniPlayerDrag_PointerReleased(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_pipDragging) return;
+        _pipDragging = false;
+        MiniPlayerTopBar.ReleasePointerCapture(e.Pointer);
+        if (_isPipMode)
+        {
+            _pipHideTimer.Stop();
+            _pipHideTimer.Start();
+        }
+        e.Handled = true;
+    }
+
+    // ==================== FEATURE 6: AUDIO-ONLY COVER ART & BLURRED BACKDROP ====================
+    private void ClearAudioArtwork()
+    {
+        _lastArtworkSource = null;
+        if (AudioArtBackdrop != null) { AudioArtBackdrop.Opacity = 0; AudioArtBackdrop.Source = null; }
+        if (AudioArtScrim != null) AudioArtScrim.Opacity = 0;
+        if (AudioArtCard != null) AudioArtCard.Visibility = Visibility.Collapsed;
+        if (AudioArtImage != null) AudioArtImage.Source = null;
+        _artworkBackdropSource?.Dispose();
+        _artworkBackdropSource = null;
+    }
+
+    private async Task UpdateAudioArtworkAndMetadataAsync(PlaylistItem item)
+    {
+        var mp = _mediaPlayer;
+        if (mp == null || mp.Media == null) return;
+        bool isAudioOnly = mp.VideoTrackCount <= 0 && string.IsNullOrEmpty(_activeVisualization);
+        _currentIsAudioOnly = isAudioOnly;
+        if (!isAudioOnly)
+        {
+            ClearAudioArtwork();
+            return;
+        }
+
+        string source = item.Source;
+        var media = mp.Media;
+
+        try
+        {
+            if (!item.IsNetworkUri && !media.IsParsed)
+                await media.Parse(MediaParseOptions.ParseLocal, 1500);
+        }
+        catch { }
+
+        if (_isDisposed || mp != _mediaPlayer || _currentItem?.Source != source || mp.Media == null) return;
+
+        isAudioOnly = mp.VideoTrackCount <= 0 && string.IsNullOrEmpty(_activeVisualization);
+        _currentIsAudioOnly = isAudioOnly;
+        if (!isAudioOnly)
+        {
+            ClearAudioArtwork();
+            return;
+        }
+
+        string? metaTitle = null, metaArtist = null, metaAlbum = null, artUrl = null;
+        try
+        {
+            metaTitle = mp.Media.Meta(MetadataType.Title);
+            metaArtist = mp.Media.Meta(MetadataType.Artist);
+            metaAlbum = mp.Media.Meta(MetadataType.Album);
+            artUrl = mp.Media.Meta(MetadataType.ArtworkURL);
+        }
+        catch { }
+
+        string displayTitle = !string.IsNullOrWhiteSpace(metaTitle)
+            ? metaTitle
+            : (item.IsNetworkUri ? item.Title : Path.GetFileNameWithoutExtension(item.Title));
+        string? artPath = MediaPreviewHelper.ResolveArtworkPath(artUrl, item.IsNetworkUri ? null : item.Source);
+
+        if (string.IsNullOrEmpty(artPath))
+        {
+            ClearAudioArtwork();
+            ShowIdleScreen(true);
+            return;
+        }
+
+        if (_lastArtworkSource == artPath && AudioArtCard.Visibility == Visibility.Visible) return;
+        _lastArtworkSource = artPath;
+
+        try
+        {
+            AudioArtImage.Source = new BitmapImage(new Uri(artPath));
+            AudioArtTitleText.Text = displayTitle;
+            string sub = string.Join(" — ", new[] { metaArtist, metaAlbum }.Where(s => !string.IsNullOrWhiteSpace(s)));
+            AudioArtSubtitleText.Text = sub;
+            AudioArtSubtitleText.Visibility = string.IsNullOrEmpty(sub) ? Visibility.Collapsed : Visibility.Visible;
+            AudioArtCard.Visibility = Visibility.Visible;
+            IdleEmblem.Visibility = Visibility.Collapsed;
+
+            var sb = await Task.Run(() => MediaPreviewHelper.CreateBlurredBackdropAsync(artPath));
+            if (_isDisposed || _currentItem?.Source != source || !_currentIsAudioOnly || _lastArtworkSource != artPath)
+            {
+                sb?.Dispose();
+                return;
+            }
+            if (sb != null)
+            {
+                var nextSrc = new SoftwareBitmapSource();
+                await nextSrc.SetBitmapAsync(sb);
+                sb.Dispose();
+                var oldSrc = _artworkBackdropSource;
+                _artworkBackdropSource = nextSrc;
+                AudioArtBackdrop.Source = nextSrc;
+                AudioArtBackdrop.Opacity = 1;
+                AudioArtScrim.Opacity = 1;
+                oldSrc?.Dispose();
+            }
+        }
+        catch { }
+    }
+
     private void MainWindow_Closed(object sender, WindowEventArgs args)
     {
         SaveCurrentResumePosition(writeDisk: true);
@@ -4722,7 +5890,11 @@ public sealed partial class MainWindow : Window
         _osdHideTimer.Stop();
         _formatHudTimer.Stop();
         _resumeHideTimer.Stop();
+        _thumbProvider?.Dispose();
+        _pipHideTimer.Stop();
         _dwmTransitionRestoreTimer.Stop();
+        _mediaBridge?.Dispose();
+        ClearAudioArtwork();
         StopRendererDiscovery();
         _mediaPlayer?.Stop();
         VideoView.MediaPlayer = null;

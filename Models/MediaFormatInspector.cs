@@ -1189,4 +1189,72 @@ public static class DisplayHdrInfo
         catch { }
         return (false, "NVIDIA GPU with driver 545+ not detected");
     }
+
+    public readonly record struct VendorVsrStatus(bool Supported, string Detail);
+    public readonly record struct SuperResolutionSupport(VendorVsrStatus Nvidia, VendorVsrStatus Intel, VendorVsrStatus Amd)
+    {
+        public bool AnySupported => Nvidia.Supported || Intel.Supported || Amd.Supported;
+    }
+
+    /// <summary>
+    /// Detects vendor-specific Super Resolution availability matching LibVLC d3d11_scaler.cpp:
+    /// - NVIDIA RTX VSR: VEN_10DE with WDDM rev*10000+build > 153000 (driver 530+)
+    /// - Intel VSR: VEN_8086 (no driver pre-check available in VLC)
+    /// - AMD AMF HQ Scaler: VEN_1002 with amfrt64.dll present in System32
+    /// </summary>
+    public static SuperResolutionSupport DetectSuperResolutionSupport()
+    {
+        var nv = new VendorVsrStatus(false, "NVIDIA GPU with driver 530+ not detected");
+        var intel = new VendorVsrStatus(false, "Intel GPU not detected");
+        var amd = new VendorVsrStatus(false, "AMD GPU with amfrt64.dll not detected");
+
+        try
+        {
+            using var classKey = Registry.LocalMachine.OpenSubKey(
+                @"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}");
+            if (classKey == null)
+                return new SuperResolutionSupport(nv, intel, amd);
+
+            bool hasAmfRuntime = File.Exists(Path.Combine(Environment.SystemDirectory, "amfrt64.dll"));
+
+            foreach (string subName in classKey.GetSubKeyNames())
+            {
+                if (subName.Length != 4 || !int.TryParse(subName, out _)) continue;
+                using var adapter = classKey.OpenSubKey(subName);
+                if (adapter == null) continue;
+                string matchId = adapter.GetValue("MatchingDeviceId") as string ?? "";
+                string desc = adapter.GetValue("DriverDesc") as string ?? "";
+                string ver = adapter.GetValue("DriverVersion") as string ?? "";
+
+                if (matchId.Contains("VEN_10DE", StringComparison.OrdinalIgnoreCase) && !nv.Supported)
+                {
+                    string[] parts = ver.Split('.');
+                    if (parts.Length == 4 && int.TryParse(parts[2], out int rev) && int.TryParse(parts[3], out int build)
+                        && rev * 10000 + build > 153000)
+                    {
+                        nv = new VendorVsrStatus(true, string.IsNullOrWhiteSpace(desc) ? $"NVIDIA driver {ver}" : desc);
+                    }
+                    else
+                    {
+                        string vText = string.IsNullOrWhiteSpace(ver) ? "unknown" : ver;
+                        nv = new VendorVsrStatus(false, $"NVIDIA driver 530+ required — found {vText}");
+                    }
+                }
+                else if (matchId.Contains("VEN_8086", StringComparison.OrdinalIgnoreCase) && !intel.Supported)
+                {
+                    intel = new VendorVsrStatus(true, string.IsNullOrWhiteSpace(desc) ? "Intel GPU detected" : desc);
+                }
+                else if (matchId.Contains("VEN_1002", StringComparison.OrdinalIgnoreCase) && !amd.Supported)
+                {
+                    if (hasAmfRuntime)
+                        amd = new VendorVsrStatus(true, string.IsNullOrWhiteSpace(desc) ? "AMD AMF ready" : desc);
+                    else
+                        amd = new VendorVsrStatus(false, "amfrt64.dll not found");
+                }
+            }
+        }
+        catch { }
+
+        return new SuperResolutionSupport(nv, intel, amd);
+    }
 }

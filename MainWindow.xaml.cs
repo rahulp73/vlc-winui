@@ -128,7 +128,7 @@ public sealed partial class MainWindow : Window
     private int _deinterlaceState = -1; // -1=Automatic, 0=Off, 1=On
     private string _deinterlaceMode = "auto";
     private string _currentDeinterlace = "";
-    private string _d3d11HdrMode = "auto";       // auto | never | always | generate
+    private string _d3d11HdrMode = "auto";       // auto | generate
     private string _d3d11UpscaleMode = "linear"; // linear | point | processor | super
     private bool _isAlwaysOnTop;
     private bool _isMinimal;
@@ -355,7 +355,10 @@ public sealed partial class MainWindow : Window
                 opts.Add($"--d3d11-hdr-mode={_d3d11HdrMode}");
         }
         if (_d3d11UpscaleMode != "linear")
-            opts.Add($"--d3d11-upscale-mode={_d3d11UpscaleMode}");
+        {
+            if (_d3d11UpscaleMode != "super" || DisplayHdrInfo.DetectSuperResolutionSupport().AnySupported)
+                opts.Add($"--d3d11-upscale-mode={_d3d11UpscaleMode}");
+        }
         opts.AddRange(_subSettings.ToLibVlcOptions());
         if (!string.IsNullOrEmpty(_activeVisualization))
         {
@@ -371,6 +374,28 @@ public sealed partial class MainWindow : Window
             }
         }
         _libVLC = new LibVLC(opts.ToArray());
+        _libVLC.Log += (_, logArgs) =>
+        {
+            string m = logArgs.Message ?? "";
+            string mod = logArgs.Module ?? "";
+            if (mod.Contains("direct3d11", StringComparison.OrdinalIgnoreCase)
+                || m.Contains("VSR", StringComparison.OrdinalIgnoreCase)
+                || m.Contains("VPE", StringComparison.OrdinalIgnoreCase)
+                || m.Contains("AMF", StringComparison.OrdinalIgnoreCase)
+                || m.Contains("Super Resolution", StringComparison.OrdinalIgnoreCase)
+                || m.Contains("upscal", StringComparison.OrdinalIgnoreCase)
+                || m.Contains("True HDR", StringComparison.OrdinalIgnoreCase)
+                || m.Contains("colorspace", StringComparison.OrdinalIgnoreCase)
+                || m.Contains("tonemap", StringComparison.OrdinalIgnoreCase))
+            {
+                string line = $"[{DateTime.Now:HH:mm:ss.fff}] [libvlc:{mod}] {m}";
+                lock (_sessionLogs)
+                {
+                    _sessionLogs.Add(line);
+                    if (_sessionLogs.Count > 500) _sessionLogs.RemoveAt(0);
+                }
+            }
+        };
 
         _mediaPlayer = new MediaPlayer(_libVLC) { Volume = (int)Math.Round(VolumeSlider.Value) };
         if (!string.IsNullOrEmpty(_selectedAudioDeviceId))
@@ -2541,6 +2566,16 @@ public sealed partial class MainWindow : Window
                 ControlBar.TranslationTransition = _barTranslationTransition;
             });
         }
+
+        if (_currentItem != null && _d3d11UpscaleMode is "super" or "processor")
+        {
+            var item = _currentItem;
+            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+            {
+                if (_isDisposed || seq != _fullscreenTransitionSeq || _currentItem?.Source != item.Source) return;
+                _ = InspectAndShowFormatHudAsync(item, forceShow: true);
+            });
+        }
     }
 
     private void SetFullscreenControlsVisible(bool visible)
@@ -2786,7 +2821,7 @@ public sealed partial class MainWindow : Window
                         _osRememberPassword = !string.IsNullOrEmpty(val);
                     }
                     else if (key.Equals("video.hdrmode", StringComparison.OrdinalIgnoreCase)
-                             && val is "auto" or "never" or "always" or "generate")
+                             && val is "auto" or "generate")
                         _d3d11HdrMode = val;
                     else if (key.Equals("video.upscalemode", StringComparison.OrdinalIgnoreCase)
                              && val is "linear" or "point" or "processor" or "super")
@@ -3289,11 +3324,9 @@ public sealed partial class MainWindow : Window
         var hdrOptions = new[]
         {
             ("Auto (match display / Hable HDR→SDR tone map)", "auto", true),
-            ("Never output HDR (force SDR + Hable tone map)", "never", true),
-            ("Always output HDR (BT.2020 / PQ)", "always", true),
             (nvTrueHdrOk
-                ? "Generate HDR from SDR (NVIDIA RTX True HDR)"
-                : $"Generate HDR from SDR ({nvReason})", "generate", nvTrueHdrOk)
+                ? "NVIDIA RTX HDR"
+                : $"NVIDIA RTX HDR ({nvReason})", "generate", nvTrueHdrOk)
         };
         var hdrCombo = new ComboBox { Header = "HDR output mode", HorizontalAlignment = HorizontalAlignment.Stretch };
         int hdrIdx = 0;
@@ -3306,19 +3339,30 @@ public sealed partial class MainWindow : Window
         hdrCombo.SelectedIndex = hdrIdx;
         root.Children.Add(hdrCombo);
 
+        var sr = DisplayHdrInfo.DetectSuperResolutionSupport();
         var upscaleOptions = new[]
         {
-            ("Linear Sampler (default)", "linear"),
-            ("Point Sampler", "point"),
-            ("Video Processor", "processor"),
-            ("Super Resolution (hardware)", "super")
+            ("Linear Sampler (default)", "linear", true),
+            ("Point Sampler", "point", true),
+            ("Video Processor", "processor", true),
+            ($"Super Resolution — NVIDIA RTX VSR ({sr.Nvidia.Detail})", "super", sr.Nvidia.Supported),
+            ($"Super Resolution — Intel VSR ({sr.Intel.Detail})", "super", sr.Intel.Supported),
+            ($"Super Resolution — AMD AMF HQ Scaler ({sr.Amd.Detail})", "super", sr.Amd.Supported)
         };
         var upscaleCombo = new ComboBox { Header = "Video upscaling mode", HorizontalAlignment = HorizontalAlignment.Stretch };
         int upIdx = 0;
+        bool matchedSuper = false;
         for (int i = 0; i < upscaleOptions.Length; i++)
         {
-            upscaleCombo.Items.Add(upscaleOptions[i].Item1);
-            if (string.Equals(upscaleOptions[i].Item2, _d3d11UpscaleMode, StringComparison.OrdinalIgnoreCase)) upIdx = i;
+            upscaleCombo.Items.Add(new ComboBoxItem { Content = upscaleOptions[i].Item1, IsEnabled = upscaleOptions[i].Item3 });
+            if (upscaleOptions[i].Item3 && string.Equals(upscaleOptions[i].Item2, _d3d11UpscaleMode, StringComparison.OrdinalIgnoreCase))
+            {
+                if (upscaleOptions[i].Item2 != "super" || !matchedSuper)
+                {
+                    upIdx = i;
+                    if (upscaleOptions[i].Item2 == "super") matchedSuper = true;
+                }
+            }
         }
         upscaleCombo.SelectedIndex = upIdx;
         root.Children.Add(upscaleCombo);
@@ -3389,7 +3433,9 @@ public sealed partial class MainWindow : Window
             string newHdr = hdrCombo.SelectedIndex >= 0 && hdrOptions[hdrCombo.SelectedIndex].Item3
                 ? hdrOptions[hdrCombo.SelectedIndex].Item2
                 : "auto";
-            string newUp = upscaleCombo.SelectedIndex >= 0 ? upscaleOptions[upscaleCombo.SelectedIndex].Item2 : "linear";
+            string newUp = upscaleCombo.SelectedIndex >= 0 && upscaleOptions[upscaleCombo.SelectedIndex].Item3
+                ? upscaleOptions[upscaleCombo.SelectedIndex].Item2
+                : "linear";
             bool videoChanged = newHdr != _d3d11HdrMode || newUp != _d3d11UpscaleMode;
             _d3d11HdrMode = newHdr;
             _d3d11UpscaleMode = newUp;
@@ -3906,6 +3952,13 @@ public sealed partial class MainWindow : Window
                     sb.AppendLine($"  Size:     {tr.Data.Video.Width}×{tr.Data.Video.Height}");
                     if (tr.Data.Video.FrameRateDen > 0 && tr.Data.Video.FrameRateNum > 0)
                         sb.AppendLine($"  FPS:      {(double)tr.Data.Video.FrameRateNum / tr.Data.Video.FrameRateDen:0.###}");
+                    var up = ComputeUpscaleStatus();
+                    if (up.ViewW > 0 && up.ViewH > 0)
+                    {
+                        sb.AppendLine($"  Viewport: {up.ViewW}×{up.ViewH}");
+                        sb.AppendLine($"  Output:   {up.FitW}×{up.FitH}");
+                        sb.AppendLine($"  Upscaler: {up.Summary}");
+                    }
                 }
                 else if (tr.TrackType == TrackType.Audio)
                 {
@@ -4403,6 +4456,68 @@ public sealed partial class MainWindow : Window
         UpdateTopRightHudTranslation();
     }
 
+    private (int SrcW, int SrcH, int ViewW, int ViewH, int FitW, int FitH, string? Tag, string Summary) ComputeUpscaleStatus()
+    {
+        if (_mediaPlayer?.Media?.Tracks == null || VideoHost == null)
+            return (0, 0, 0, 0, 0, 0, null, "Linear Sampler");
+
+        int srcW = 0, srcH = 0;
+        uint sarNum = 1, sarDen = 1;
+        int activeVidId = _mediaPlayer.VideoTrack;
+        foreach (var tr in _mediaPlayer.Media.Tracks)
+        {
+            if (tr.TrackType != TrackType.Video) continue;
+            if (activeVidId <= 0 || tr.Id == activeVidId)
+            {
+                srcW = (int)tr.Data.Video.Width;
+                srcH = (int)tr.Data.Video.Height;
+                if (tr.Data.Video.SarNum > 0 && tr.Data.Video.SarDen > 0)
+                {
+                    sarNum = tr.Data.Video.SarNum;
+                    sarDen = tr.Data.Video.SarDen;
+                }
+                if (tr.Id == activeVidId) break;
+            }
+        }
+
+        double dpi = VideoHost.XamlRoot?.RasterizationScale ?? 1.0;
+        int viewW = (int)Math.Round(VideoHost.ActualWidth * dpi);
+        int viewH = (int)Math.Round(VideoHost.ActualHeight * dpi);
+        if (srcW <= 0 || srcH <= 0 || viewW <= 0 || viewH <= 0)
+            return (srcW, srcH, viewW, viewH, 0, 0, null, _d3d11UpscaleMode);
+
+        double dar = ((double)srcW * sarNum) / ((double)srcH * sarDen);
+        int fitW, fitH;
+        if ((double)viewW / viewH > dar)
+        {
+            fitH = viewH;
+            fitW = (int)Math.Round(viewH * dar);
+        }
+        else
+        {
+            fitW = viewW;
+            fitH = (int)Math.Round(viewW / dar);
+        }
+
+        bool enlarging = srcW < fitW || srcH < fitH;
+        if (_d3d11UpscaleMode == "super")
+        {
+            var sr = DisplayHdrInfo.DetectSuperResolutionSupport();
+            if (!sr.AnySupported)
+                return (srcW, srcH, viewW, viewH, fitW, fitH, null, "Linear Sampler (no supported VSR GPU)");
+            return enlarging
+                ? (srcW, srcH, viewW, viewH, fitW, fitH, "VSR", "Super Resolution (active — enlarging; check Messages for driver status)")
+                : (srcW, srcH, viewW, viewH, fitW, fitH, null, "Super Resolution (standby — video not enlarged)");
+        }
+        if (_d3d11UpscaleMode == "processor")
+        {
+            return enlarging
+                ? (srcW, srcH, viewW, viewH, fitW, fitH, "VP", "Video Processor (active — enlarging)")
+                : (srcW, srcH, viewW, viewH, fitW, fitH, null, "Video Processor (standby — video not enlarged)");
+        }
+        return (srcW, srcH, viewW, viewH, fitW, fitH, null, _d3d11UpscaleMode == "point" ? "Point Sampler" : "Linear Sampler");
+    }
+
     private void UpdateTopRightHudTranslation()
     {
         if (TopRightHud == null) return;
@@ -4455,22 +4570,27 @@ public sealed partial class MainWindow : Window
         if (!forceShow && _formatHudShownForSource == source) return;
         _formatHudShownForSource = source;
 
-        // 1. Video dynamic range section (DOLBY VISION / HDR10 / HLG / SDR + live Windows HDR state)
+        // 1. Video dynamic range section (DOLBY VISION / HDR10 / HLG / SDR + live Windows HDR & upscaler state)
         bool hasVideo = _mediaPlayer.VideoTrackCount > 0 && string.IsNullOrEmpty(_activeVisualization);
         bool? monitorHdrOn = hasVideo ? DisplayHdrInfo.IsWindowMonitorHdrEnabled(_hwnd) : null;
-        bool forcedSdr = string.Equals(_d3d11HdrMode, "never", StringComparison.OrdinalIgnoreCase);
-        bool hdrOutputActive = !forcedSdr && (monitorHdrOn == true || string.Equals(_d3d11HdrMode, "always", StringComparison.OrdinalIgnoreCase));
+        bool hdrOutputActive = monitorHdrOn == true;
+        var upscale = hasVideo ? ComputeUpscaleStatus() : default;
+        string scaleNote = (hasVideo && upscale.Tag != null)
+            ? $"{upscale.SrcW}×{upscale.SrcH} → {upscale.FitW}×{upscale.FitH} · {upscale.Tag}"
+            : "";
 
         if (hasVideo && info.IsHdr)
         {
             HdrBadgeTitle.Text = info.HdrLabel;
             string outState = hdrOutputActive
                 ? "PASSTHROUGH"
-                : (monitorHdrOn == false || forcedSdr ? "TONE-MAPPED → SDR" : "");
-            HdrBadgeSub.Text = string.IsNullOrEmpty(outState)
-                ? info.HdrSubLabel
-                : (string.IsNullOrEmpty(info.HdrSubLabel) ? outState : $"{info.HdrSubLabel} · {outState}");
-            HdrBadgeSub.Visibility = string.IsNullOrWhiteSpace(HdrBadgeSub.Text) ? Visibility.Collapsed : Visibility.Visible;
+                : (monitorHdrOn == false ? "TONE-MAPPED → SDR" : "");
+            var parts = new List<string>(3);
+            if (!string.IsNullOrEmpty(info.HdrSubLabel)) parts.Add(info.HdrSubLabel);
+            if (!string.IsNullOrEmpty(outState)) parts.Add(outState);
+            if (!string.IsNullOrEmpty(scaleNote)) parts.Add(scaleNote);
+            HdrBadgeSub.Text = string.Join(" · ", parts);
+            HdrBadgeSub.Visibility = parts.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
             FormatHudPanel.BorderBrush = new SolidColorBrush(info.IsDolbyVision
                 ? ColorHelper.FromArgb(210, 255, 255, 255)
                 : ColorHelper.FromArgb(hdrOutputActive ? (byte)220 : (byte)160, 224, 177, 90));
@@ -4482,8 +4602,11 @@ public sealed partial class MainWindow : Window
             bool autoHdr = string.Equals(_d3d11HdrMode, "generate", StringComparison.OrdinalIgnoreCase)
                            && monitorHdrOn == true
                            && DisplayHdrInfo.DetectNvidiaTrueHdrSupport().Supported;
-            HdrBadgeSub.Text = autoHdr ? "TRUE HDR" : "";
-            HdrBadgeSub.Visibility = autoHdr ? Visibility.Visible : Visibility.Collapsed;
+            var parts = new List<string>(2);
+            if (autoHdr) parts.Add("RTX HDR");
+            if (!string.IsNullOrEmpty(scaleNote)) parts.Add(scaleNote);
+            HdrBadgeSub.Text = string.Join(" · ", parts);
+            HdrBadgeSub.Visibility = parts.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
             FormatHudPanel.BorderBrush = new SolidColorBrush(autoHdr
                 ? ColorHelper.FromArgb(200, 224, 177, 90)
                 : ColorHelper.FromArgb(72, 255, 255, 255));

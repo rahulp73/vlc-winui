@@ -120,6 +120,8 @@ public sealed partial class MainWindow : Window
     private int _wheelSeekSec = 5;
     private int _volumeCap = 200;
     private bool _alwaysFitDefault = true;
+    private bool _autoCheckUpdates = true;
+    private long _lastUpdateCheckUtc;
 
     // Taskbar preview controls bridge
     private SystemMediaBridge? _mediaBridge;
@@ -371,6 +373,7 @@ public sealed partial class MainWindow : Window
         {
             UpdateTitleBarInsets();
             _mediaBridge?.EnsureThumbButtons();
+            _ = AutoCheckUpdatesOnStartupAsync();
         };
         RootGrid.SizeChanged += (_, _) => UpdateTitleBarInsets();
         RootGrid.PreviewKeyDown += RootGrid_PreviewKeyDown;
@@ -3032,6 +3035,11 @@ public sealed partial class MainWindow : Window
                     else if (key.Equals("audio.volumecap", StringComparison.OrdinalIgnoreCase)
                              && int.TryParse(val, out int vc) && vc is 100 or 125 or 200)
                         _volumeCap = vc;
+                    else if (key.Equals("updates.autocheck", StringComparison.OrdinalIgnoreCase))
+                        _autoCheckUpdates = !val.Equals("false", StringComparison.OrdinalIgnoreCase);
+                    else if (key.Equals("updates.lastcheck", StringComparison.OrdinalIgnoreCase)
+                             && long.TryParse(val, out long lc) && lc > 0)
+                        _lastUpdateCheckUtc = lc;
                 }
             }
         }
@@ -3071,6 +3079,9 @@ public sealed partial class MainWindow : Window
             lines.Add($"playback.remembertracks={(_rememberTracks ? "true" : "false")}");
             lines.Add($"playback.wheelseek={_wheelSeekSec}");
             lines.Add($"audio.volumecap={_volumeCap}");
+            lines.Add($"updates.autocheck={(_autoCheckUpdates ? "true" : "false")}");
+            if (_lastUpdateCheckUtc > 0)
+                lines.Add($"updates.lastcheck={_lastUpdateCheckUtc}");
             File.WriteAllLines(SettingsFilePath, lines);
         }
         catch { }
@@ -3624,9 +3635,11 @@ public sealed partial class MainWindow : Window
 
         var resumeSwitch = new ToggleSwitch { Header = "Remember playback position (Resume banner)", IsOn = _resumeEnabled };
         var rememberTracksSwitch = new ToggleSwitch { Header = "Remember audio & subtitle tracks per video", IsOn = _rememberTracks };
+        var autoUpdateSwitch = new ToggleSwitch { Header = "Automatically check for updates (once a day)", IsOn = _autoCheckUpdates };
         var denseSwitch = new ToggleSwitch { Header = "Dense Interface (compact bars & playlist)", IsOn = _isDense };
         playRoot.Children.Add(resumeSwitch);
         playRoot.Children.Add(rememberTracksSwitch);
+        playRoot.Children.Add(autoUpdateSwitch);
 
         int[] wheelValues = { 2, 5, 10, 15 };
         var wheelCombo = new ComboBox { Header = "Mouse wheel seek step (on seek bar)", HorizontalAlignment = HorizontalAlignment.Stretch };
@@ -3769,6 +3782,7 @@ public sealed partial class MainWindow : Window
             _volumeCap = 200;
             _resumeEnabled = true;
             _rememberTracks = true;
+            _autoCheckUpdates = true;
             _wheelSeekSec = 5;
             ApplyVolumeCap();
             SetDense(false, showOsd: false, save: false);
@@ -3806,6 +3820,7 @@ public sealed partial class MainWindow : Window
             _resumeEnabled = resumeSwitch.IsOn;
             if (!_resumeEnabled) HideResumeBanner();
             _rememberTracks = rememberTracksSwitch.IsOn;
+            _autoCheckUpdates = autoUpdateSwitch.IsOn;
             _wheelSeekSec = wheelCombo.SelectedIndex >= 0 ? wheelValues[wheelCombo.SelectedIndex] : 5;
             if (denseSwitch.IsOn != _isDense) SetDense(denseSwitch.IsOn, showOsd: false, save: false);
             CopySubtitleSettings(draft, _subSettings);
@@ -4490,11 +4505,97 @@ public sealed partial class MainWindow : Window
         return c;
     }
 
-    private async void CheckUpdates_Click(object sender, RoutedEventArgs e)
+    private sealed record UpdateCheckResult(
+        Version CurrentVer,
+        string CurrentText,
+        string Tag,
+        string? ReleaseUrl,
+        string Body,
+        string? AssetName,
+        string? AssetUrl,
+        long AssetSize,
+        bool IsUpdateAvailable);
+
+    private static (Version Ver, string Text) GetCurrentAppVersion()
     {
         var asmVer = typeof(MainWindow).Assembly.GetName().Version;
         var currentVer = asmVer != null ? new Version(asmVer.Major, asmVer.Minor, Math.Max(0, asmVer.Build)) : new Version(1, 0, 0);
-        string currentText = $"{currentVer.Major}.{currentVer.Minor}.{currentVer.Build}";
+        return (currentVer, $"{currentVer.Major}.{currentVer.Minor}.{currentVer.Build}");
+    }
+
+    private static async Task<UpdateCheckResult> FetchLatestUpdateAsync(CancellationToken ct)
+    {
+        var (currentVer, currentText) = GetCurrentAppVersion();
+        using var resp = await UpdateHttp.GetAsync("https://api.github.com/repos/rahulp73/vlc-winui/releases/latest", ct);
+        resp.EnsureSuccessStatusCode();
+        string json = await resp.Content.ReadAsStringAsync(ct);
+        using var doc = JsonDocument.Parse(json);
+        var rootEl = doc.RootElement;
+
+        string tag = rootEl.TryGetProperty("tag_name", out var tp) ? tp.GetString() ?? "" : "";
+        string htmlUrl = rootEl.TryGetProperty("html_url", out var hp) ? hp.GetString() ?? "" : "";
+        string body = rootEl.TryGetProperty("body", out var bp) ? bp.GetString() ?? "" : "";
+        string? assetName = null;
+        string? assetUrl = null;
+        long assetSize = 0;
+
+        if (rootEl.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var a in assets.EnumerateArray())
+            {
+                string name = a.TryGetProperty("name", out var np) ? np.GetString() ?? "" : "";
+                if (!name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) continue;
+                assetName = name;
+                assetUrl = a.TryGetProperty("browser_download_url", out var up) ? up.GetString() : null;
+                assetSize = a.TryGetProperty("size", out var sp) && sp.TryGetInt64(out long sz) ? sz : 0;
+                break;
+            }
+        }
+
+        string cleanVer = tag.TrimStart('v', 'V');
+        bool isNewer = false;
+        if (Version.TryParse(cleanVer, out var latestVer) && latestVer != null)
+        {
+            var normLatest = new Version(latestVer.Major, latestVer.Minor, Math.Max(0, latestVer.Build));
+            isNewer = normLatest > currentVer;
+        }
+
+        return new UpdateCheckResult(currentVer, currentText, tag, string.IsNullOrWhiteSpace(htmlUrl) ? null : htmlUrl, body, assetName, assetUrl, assetSize, isNewer);
+    }
+
+    private async Task AutoCheckUpdatesOnStartupAsync()
+    {
+        if (!_autoCheckUpdates) return;
+        long nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        if (_lastUpdateCheckUtc > 0 && nowUnix - _lastUpdateCheckUtc < 86_400) return;
+
+        try
+        {
+            await Task.Delay(2500);
+            if (_isDisposed || !_autoCheckUpdates) return;
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var result = await FetchLatestUpdateAsync(cts.Token);
+            if (_isDisposed) return;
+            _lastUpdateCheckUtc = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            SaveSettings();
+
+            if (result.IsUpdateAvailable && !_isDialogOpen)
+            {
+                DispatcherQueue.TryEnqueue(async () =>
+                {
+                    if (_isDisposed || _isDialogOpen) return;
+                    await ShowUpdateDialogAsync(result);
+                });
+            }
+        }
+        catch { /* Stay silent offline or on transient API errors */ }
+    }
+
+    private async void CheckUpdates_Click(object sender, RoutedEventArgs e) => await ShowUpdateDialogAsync(prefetched: null);
+
+    private async Task ShowUpdateDialogAsync(UpdateCheckResult? prefetched)
+    {
+        var (_, currentText) = GetCurrentAppVersion();
 
         var panel = new StackPanel { Spacing = 10, Width = 440 };
         var statusText = new TextBlock
@@ -4525,9 +4626,46 @@ public sealed partial class MainWindow : Window
         string? assetName = null;
         long assetSize = 0;
 
+        void ApplyResult(UpdateCheckResult res)
+        {
+            assetName = res.AssetName;
+            assetUrl = res.AssetUrl;
+            assetSize = res.AssetSize;
+            if (!string.IsNullOrWhiteSpace(res.ReleaseUrl) && Uri.TryCreate(res.ReleaseUrl, UriKind.Absolute, out var releaseUri))
+                linkBtn.NavigateUri = releaseUri;
+
+            if (res.IsUpdateAvailable)
+            {
+                string sizeText = assetSize > 0 ? $" ({assetSize / 1048576.0:0.0} MB)" : "";
+                statusText.Text = $"Update available: VLC WinUI {res.Tag}{sizeText}\nCurrent version: {res.CurrentText}";
+                if (!string.IsNullOrWhiteSpace(res.Body))
+                {
+                    notesText.Text = res.Body;
+                    notesScroll.Visibility = Visibility.Visible;
+                }
+                if (!string.IsNullOrWhiteSpace(assetUrl))
+                {
+                    installBtn.Content = $"Download & Install{sizeText}";
+                    installBtn.Visibility = Visibility.Visible;
+                }
+                linkBtn.Content = "Release Notes";
+            }
+            else if (Version.TryParse(res.Tag.TrimStart('v', 'V'), out _))
+            {
+                statusText.Text = $"You're up to date!\nCurrent version: VLC WinUI {res.CurrentText} (Latest: {res.Tag})";
+            }
+            else
+            {
+                statusText.Text = $"Latest release on GitHub: {res.Tag}\nCurrent version: {res.CurrentText}";
+            }
+            progress.IsIndeterminate = false;
+            progress.Visibility = Visibility.Collapsed;
+            actionRow.Visibility = Visibility.Visible;
+        }
+
         var dialog = new ContentDialog
         {
-            Title = "Check for Updates",
+            Title = prefetched != null ? "Update Available" : "Check for Updates",
             Content = panel,
             CloseButtonText = "Close",
             XamlRoot = RootGrid.XamlRoot,
@@ -4592,78 +4730,31 @@ public sealed partial class MainWindow : Window
             }
         };
 
-        dialog.Opened += async (_, _) =>
+        if (prefetched != null)
         {
-            try
+            ApplyResult(prefetched);
+        }
+        else
+        {
+            dialog.Opened += async (_, _) =>
             {
-                using var cts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(15));
-                using var resp = await UpdateHttp.GetAsync("https://api.github.com/repos/rahulp73/vlc-winui/releases/latest", cts.Token);
-                resp.EnsureSuccessStatusCode();
-                string json = await resp.Content.ReadAsStringAsync(cts.Token);
-                using var doc = JsonDocument.Parse(json);
-                var rootEl = doc.RootElement;
-
-                string tag = rootEl.TryGetProperty("tag_name", out var tp) ? tp.GetString() ?? "" : "";
-                string htmlUrl = rootEl.TryGetProperty("html_url", out var hp) ? hp.GetString() ?? "" : "";
-                string body = rootEl.TryGetProperty("body", out var bp) ? bp.GetString() ?? "" : "";
-                if (Uri.TryCreate(htmlUrl, UriKind.Absolute, out var releaseUri))
-                    linkBtn.NavigateUri = releaseUri;
-
-                if (rootEl.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
+                try
                 {
-                    foreach (var a in assets.EnumerateArray())
-                    {
-                        string name = a.TryGetProperty("name", out var np) ? np.GetString() ?? "" : "";
-                        if (!name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) continue;
-                        assetName = name;
-                        assetUrl = a.TryGetProperty("browser_download_url", out var up) ? up.GetString() : null;
-                        assetSize = a.TryGetProperty("size", out var sp) && sp.TryGetInt64(out long sz) ? sz : 0;
-                        break;
-                    }
+                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                    var res = await FetchLatestUpdateAsync(cts.Token);
+                    _lastUpdateCheckUtc = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                    SaveSettings();
+                    ApplyResult(res);
                 }
-
-                string cleanVer = tag.TrimStart('v', 'V');
-                bool parsed = Version.TryParse(cleanVer, out var latestVer);
-                if (parsed && latestVer != null)
+                catch (Exception ex)
                 {
-                    var normLatest = new Version(latestVer.Major, latestVer.Minor, Math.Max(0, latestVer.Build));
-                    if (normLatest > currentVer)
-                    {
-                        string sizeText = assetSize > 0 ? $" ({assetSize / 1048576.0:0.0} MB)" : "";
-                        statusText.Text = $"Update available: VLC WinUI {tag}{sizeText}\nCurrent version: {currentText}";
-                        if (!string.IsNullOrWhiteSpace(body))
-                        {
-                            notesText.Text = body;
-                            notesScroll.Visibility = Visibility.Visible;
-                        }
-                        if (!string.IsNullOrWhiteSpace(assetUrl))
-                        {
-                            installBtn.Content = $"Download & Install{sizeText}";
-                            installBtn.Visibility = Visibility.Visible;
-                        }
-                        linkBtn.Content = "Release Notes";
-                    }
-                    else
-                    {
-                        statusText.Text = $"You're up to date!\nCurrent version: VLC WinUI {currentText} (Latest: {tag})";
-                    }
+                    statusText.Text = $"Could not check for updates: {ex.Message}\nCurrent version: VLC WinUI {currentText}";
+                    progress.IsIndeterminate = false;
+                    progress.Visibility = Visibility.Collapsed;
+                    actionRow.Visibility = Visibility.Visible;
                 }
-                else
-                {
-                    statusText.Text = $"Latest release on GitHub: {tag}\nCurrent version: {currentText}";
-                }
-            }
-            catch (Exception ex)
-            {
-                statusText.Text = $"Could not check for updates: {ex.Message}\nCurrent version: VLC WinUI {currentText}";
-            }
-            finally
-            {
-                progress.IsIndeterminate = false;
-                progress.Visibility = Visibility.Collapsed;
-                actionRow.Visibility = Visibility.Visible;
-            }
-        };
+            };
+        }
 
         _isDialogOpen = true;
         if (_isFullscreen) SetFullscreenControlsVisible(true);

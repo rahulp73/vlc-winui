@@ -470,13 +470,13 @@
                                     IsHitTestVisible="False"
                                     Visibility="Collapsed"
                                     Spacing="14">
-                            <Border Width="220" Height="220"
-                                    CornerRadius="12"
+                            <Border CornerRadius="12"
                                     BorderBrush="#38FFFFFF"
                                     BorderThickness="1"
                                     HorizontalAlignment="Center">
                                 <Image x:Name="AudioArtImage"
-                                       Stretch="UniformToFill" />
+                                       MaxWidth="320" MaxHeight="240"
+                                       Stretch="Uniform" />
                             </Border>
                             <StackPanel Spacing="4" HorizontalAlignment="Center">
                                 <TextBlock x:Name="AudioArtTitleText"

@@ -384,6 +384,9 @@
                     <MenuFlyoutSeparator />
                     <MenuFlyoutSubItem Text="Add Interface" IsEnabled="False">
                         <MenuFlyoutItem Text="Console" IsEnabled="False" />
+                        <MenuFlyoutItem Text="Telnet" IsEnabled="False" />
+                        <MenuFlyoutItem Text="Web" IsEnabled="False" />
+                        <MenuFlyoutItem Text="Mouse Gestures" IsEnabled="False" />
                     </MenuFlyoutSubItem>
                     <MenuFlyoutSeparator />
                     <MenuFlyoutItem x:Name="MenuVLsub" Text="VLsub" Click="VLsub_Click" />
@@ -508,28 +511,107 @@
                             </Grid>
                         </Border>
 
-                        <Border x:Name="OsdBadge"
-                                HorizontalAlignment="Right"
-                                VerticalAlignment="Top"
-                                Margin="24"
-                                Padding="14,8"
-                                CornerRadius="8"
-                                Background="{ThemeResource OsdBadgeBrush}"
-                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                                BorderThickness="1"
-                                Opacity="0"
-                                IsHitTestVisible="False">
-                            <Border.OpacityTransition>
-                                <ScalarTransition Duration="0:0:0.14" />
-                            </Border.OpacityTransition>
-                            <Border.TranslationTransition>
+                        <Grid x:Name="TopRightHud"
+                              HorizontalAlignment="Right"
+                              VerticalAlignment="Top"
+                              Margin="16"
+                              IsHitTestVisible="False">
+                            <Grid.TranslationTransition>
                                 <Vector3Transition Duration="0:0:0.24" />
-                            </Border.TranslationTransition>
-                            <TextBlock x:Name="OsdText"
-                                       FontSize="14"
-                                       FontWeight="SemiBold"
-                                       Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
-                        </Border>
+                            </Grid.TranslationTransition>
+
+                            <!-- LG TV-style single combined Video (SDR/HDR) | Audio format pill in top-right corner -->
+                            <Border x:Name="FormatHudPanel"
+                                    HorizontalAlignment="Right"
+                                    VerticalAlignment="Top"
+                                    Padding="12,6"
+                                    CornerRadius="6"
+                                    Background="#D6101012"
+                                    BorderBrush="#48FFFFFF"
+                                    BorderThickness="1"
+                                    Opacity="0">
+                                <Border.OpacityTransition>
+                                    <ScalarTransition Duration="0:0:0.35" />
+                                </Border.OpacityTransition>
+
+                                <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                    <StackPanel x:Name="HdrBadge"
+                                                Orientation="Horizontal"
+                                                Spacing="6"
+                                                Visibility="Collapsed"
+                                                VerticalAlignment="Center">
+                                        <TextBlock x:Name="HdrBadgeTitle"
+                                                   Text="HDR10"
+                                                   FontSize="12.5"
+                                                   FontWeight="Bold"
+                                                   CharacterSpacing="80"
+                                                   Foreground="#FFFFFFFF"
+                                                   VerticalAlignment="Center" />
+                                        <TextBlock x:Name="HdrBadgeSub"
+                                                   Text="BT.2020 · PQ"
+                                                   FontSize="9.5"
+                                                   FontWeight="SemiBold"
+                                                   CharacterSpacing="50"
+                                                   Foreground="#BFFFFFFF"
+                                                   VerticalAlignment="Center" />
+                                    </StackPanel>
+
+                                    <Border x:Name="FormatHudDivider"
+                                            Width="1"
+                                            Height="16"
+                                            Background="#40FFFFFF"
+                                            Visibility="Collapsed"
+                                            VerticalAlignment="Center" />
+
+                                    <StackPanel x:Name="AudioBadge"
+                                                Orientation="Horizontal"
+                                                Spacing="7"
+                                                Visibility="Collapsed"
+                                                VerticalAlignment="Center">
+                                        <FontIcon Glyph="&#xE767;" FontSize="12" Foreground="#DCEEEEEE" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="AudioBadgeTitle"
+                                                   Text="DOLBY DIGITAL+"
+                                                   FontSize="12"
+                                                   FontWeight="Bold"
+                                                   CharacterSpacing="60"
+                                                   Foreground="#FFFFFFFF"
+                                                   VerticalAlignment="Center" />
+                                        <Border x:Name="AudioBadgeChannels"
+                                                Padding="5,1"
+                                                CornerRadius="3"
+                                                Background="#26FFFFFF"
+                                                VerticalAlignment="Center">
+                                            <TextBlock x:Name="AudioBadgeChannelsText"
+                                                       Text="5.1"
+                                                       FontSize="10"
+                                                       FontWeight="Bold"
+                                                       Foreground="#EFFFFFFF" />
+                                        </Border>
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+
+                            <Border x:Name="OsdBadge"
+                                    HorizontalAlignment="Right"
+                                    VerticalAlignment="Top"
+                                    Padding="14,8"
+                                    CornerRadius="8"
+                                    Background="{ThemeResource OsdBadgeBrush}"
+                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                    BorderThickness="1"
+                                    Opacity="0">
+                                <Border.OpacityTransition>
+                                    <ScalarTransition Duration="0:0:0.14" />
+                                </Border.OpacityTransition>
+                                <Border.TranslationTransition>
+                                    <Vector3Transition Duration="0:0:0.18" />
+                                </Border.TranslationTransition>
+                                <TextBlock x:Name="OsdText"
+                                           FontSize="14"
+                                           FontWeight="SemiBold"
+                                           Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                            </Border>
+                        </Grid>
                     </Grid>
 
                     <!-- Unified Transport Bar (Docked normally, floating Acrylic in Fullscreen) -->

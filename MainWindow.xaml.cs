@@ -1,11 +1,14 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net.Http;
 using System.Numerics;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text.Json;
 using System.Threading.Tasks;
 using LibVLCSharp.Platforms.Windows;
 using LibVLCSharp.Shared;
@@ -125,6 +128,8 @@ public sealed partial class MainWindow : Window
     private int _deinterlaceState = -1; // -1=Automatic, 0=Off, 1=On
     private string _deinterlaceMode = "auto";
     private string _currentDeinterlace = "";
+    private string _d3d11HdrMode = "auto";       // auto | never | always | generate
+    private string _d3d11UpscaleMode = "linear"; // linear | point | processor | super
     private bool _isAlwaysOnTop;
     private bool _isMinimal;
     private bool _showAdvancedControls;
@@ -180,6 +185,10 @@ public sealed partial class MainWindow : Window
 
     private readonly DispatcherTimer _fsHideTimer;
     private readonly DispatcherTimer _osdHideTimer;
+    private readonly DispatcherTimer _formatHudTimer;
+    private ContainerFormatInfo? _currentFormatInfo;
+    private string? _formatInspectedSource;
+    private string? _formatHudShownForSource;
     private Windows.Foundation.Point _lastPointerPos;
 
     private static readonly string[] MediaExtensions =
@@ -252,6 +261,14 @@ public sealed partial class MainWindow : Window
         {
             OsdBadge.Opacity = 0;
             _osdHideTimer.Stop();
+        };
+
+        _formatHudTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(4.5) };
+        _formatHudTimer.Tick += (_, _) =>
+        {
+            FormatHudPanel.Opacity = 0;
+            OsdBadge.Translation = Vector3.Zero;
+            _formatHudTimer.Stop();
         };
 
         _resumeHideTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(8) };
@@ -332,6 +349,13 @@ public sealed partial class MainWindow : Window
         opts.Add($"--deinterlace={_deinterlaceState}");
         if (_deinterlaceMode != "auto")
             opts.Add($"--deinterlace-mode={_deinterlaceMode}");
+        if (_d3d11HdrMode != "auto")
+        {
+            if (_d3d11HdrMode != "generate" || DisplayHdrInfo.DetectNvidiaTrueHdrSupport().Supported)
+                opts.Add($"--d3d11-hdr-mode={_d3d11HdrMode}");
+        }
+        if (_d3d11UpscaleMode != "linear")
+            opts.Add($"--d3d11-upscale-mode={_d3d11UpscaleMode}");
         opts.AddRange(_subSettings.ToLibVlcOptions());
         if (!string.IsNullOrEmpty(_activeVisualization))
         {
@@ -753,6 +777,8 @@ public sealed partial class MainWindow : Window
         RefreshAudioDeviceMenu();
         UpdatePlaybackMenuStates();
         UpdateTitle();
+        if (_currentItem != null && _formatHudShownForSource != _currentItem.Source)
+            _ = InspectAndShowFormatHudAsync(_currentItem, forceShow: false);
     }
 
     private void OnPaused()
@@ -778,6 +804,10 @@ public sealed partial class MainWindow : Window
         _abStartMs = -1;
         _abEndMs = -1;
         _abLoopLabel = "A→B Loop: Set Point A";
+        _formatHudShownForSource = null;
+        FormatHudPanel.Opacity = 0;
+        OsdBadge.Translation = Vector3.Zero;
+        _formatHudTimer.Stop();
         SyncAdvABLoopButton();
         RefreshTitleChapterMenus();
         UpdatePlaybackMenuStates();
@@ -1089,6 +1119,12 @@ public sealed partial class MainWindow : Window
         _abStartMs = -1;
         _abEndMs = -1;
         _abLoopLabel = "A→B Loop: Set Point A";
+        _currentFormatInfo = null;
+        _formatInspectedSource = null;
+        _formatHudShownForSource = null;
+        FormatHudPanel.Opacity = 0;
+        OsdBadge.Translation = Vector3.Zero;
+        _formatHudTimer.Stop();
         SyncAdvABLoopButton();
 
         if (_resumePositions.TryGetValue(item.Source, out var saved) && saved.TimeMs > 0)
@@ -1300,116 +1336,293 @@ public sealed partial class MainWindow : Window
     private MenuFlyout BuildVideoContextMenu()
     {
         var menu = new MenuFlyout();
+        bool hasMedia = _mediaPlayer?.Media != null && _currentItem != null;
+        bool hasSeek = hasMedia && (_mediaPlayer?.Length ?? 0) > 0;
+        bool hasPlaylist = _allItems.Count > 0;
+        bool hasVideo = hasMedia && (_mediaPlayer?.VideoTrackCount ?? 0) > 0 && string.IsNullOrEmpty(_activeVisualization);
 
-        // Transport
+        // 1. Transport (matches classic VLC right-click root order)
         bool playing = _mediaPlayer?.IsPlaying == true;
         menu.Items.Add(MakeItem(playing ? "Pause" : "Play", playing ? "\uE769" : "\uE768", PlayPause_Click));
-        menu.Items.Add(MakeItem("Stop", "\uE71A", Stop_Click));
-        menu.Items.Add(MakeItem("Previous", "\uE892", Prev_Click));
-        menu.Items.Add(MakeItem("Next", "\uE893", Next_Click));
-        menu.Items.Add(new MenuFlyoutSeparator());
-
-        // Playback submenu
-        var playbackSub = new MenuFlyoutSubItem { Text = "Playback" };
-        playbackSub.Items.Add(BuildTitleSubmenu());
-        playbackSub.Items.Add(BuildChapterSubmenu());
-        playbackSub.Items.Add(new MenuFlyoutSeparator());
-        playbackSub.Items.Add(MakeItem("Faster (+0.25×)", null, SpeedFaster_Click));
-        playbackSub.Items.Add(MakeItem("Normal (1.00×)", null, SpeedReset_Click));
-        playbackSub.Items.Add(MakeItem("Slower (−0.25×)", null, SpeedSlower_Click));
-        playbackSub.Items.Add(new MenuFlyoutSeparator());
-        playbackSub.Items.Add(MakeItem("Jump +10s", null, JumpForward_Click));
-        playbackSub.Items.Add(MakeItem("Jump −10s", null, JumpBackward_Click));
-        playbackSub.Items.Add(MakeItem("Go to Time...", null, GoToTime_Click));
-        playbackSub.Items.Add(MakeItem(_abLoopLabel, null, ABLoop_Click));
-        playbackSub.Items.Add(MakeItem("Next Frame", null, NextFrame_Click));
-        menu.Items.Add(playbackSub);
-
-        // Audio submenu
-        var audioSub = new MenuFlyoutSubItem { Text = "Audio" };
-        audioSub.Items.Add(CloneTrackSubmenu("Audio Track", _mediaPlayer?.AudioTrackDescription, _mediaPlayer?.AudioTrack ?? -1, id => { _mediaPlayer?.SetAudioTrack(id); RefreshAllDynamicMenus(); }));
-        audioSub.Items.Add(BuildAudioDeviceSubmenu());
-        audioSub.Items.Add(BuildStereoSubmenu());
-        audioSub.Items.Add(new MenuFlyoutSeparator());
-        audioSub.Items.Add(MakeItem("Delay +50 ms", null, AudioDelayPlus_Click));
-        audioSub.Items.Add(MakeItem("Delay −50 ms", null, AudioDelayMinus_Click));
-        audioSub.Items.Add(MakeItem("Reset Delay (0 ms)", null, AudioDelayReset_Click));
-        audioSub.Items.Add(new MenuFlyoutSeparator());
-        audioSub.Items.Add(MakeItem("Volume +5%", null, VolUp_Click));
-        audioSub.Items.Add(MakeItem("Volume −5%", null, VolDown_Click));
-        audioSub.Items.Add(MakeItem(_mediaPlayer?.Mute == true ? "Unmute" : "Mute", "\uE74F", Mute_Click));
-        audioSub.Items.Add(MakeItem("Audio Equalizer...", "\uE9E9", ToggleEqualizer_Click));
-        menu.Items.Add(audioSub);
-
-        // Video submenu (no icons mixed with tick marks; toggles grouped at the end)
-        var videoSub = new MenuFlyoutSubItem { Text = "Video" };
-        videoSub.Items.Add(CloneTrackSubmenu("Video Track", _mediaPlayer?.VideoTrackDescription, _mediaPlayer?.VideoTrack ?? -1, id => { _mediaPlayer?.SetVideoTrack(id); RefreshAllDynamicMenus(); }));
-        videoSub.Items.Add(BuildZoomSubmenu());
-        videoSub.Items.Add(BuildAspectSubmenu());
-        videoSub.Items.Add(BuildCropSubmenu());
-        videoSub.Items.Add(BuildDeinterlaceSubmenu());
-        videoSub.Items.Add(new MenuFlyoutSeparator());
-        videoSub.Items.Add(MakeItem("Take Snapshot", null, Snapshot_Click));
-        videoSub.Items.Add(new MenuFlyoutSeparator());
-        var aotToggle = new ToggleMenuFlyoutItem { Text = "Always on Top", IsChecked = _isAlwaysOnTop };
-        aotToggle.Click += (_, _) => SetAlwaysOnTop(aotToggle.IsChecked);
-        videoSub.Items.Add(aotToggle);
-        menu.Items.Add(videoSub);
-
-        // Subtitle submenu
-        var subSub = new MenuFlyoutSubItem { Text = "Subtitle" };
-        subSub.Items.Add(MakeItem("Add Subtitle File...", "\uE8E5", AddSubtitle_Click));
-        subSub.Items.Add(CloneTrackSubmenu("Sub Track", _mediaPlayer?.SpuDescription, _mediaPlayer?.Spu ?? -1, id => { _mediaPlayer?.SetSpu(id); RefreshAllDynamicMenus(); }));
-        subSub.Items.Add(new MenuFlyoutSeparator());
-        subSub.Items.Add(MakeItem("Delay +50 ms", null, SubDelayPlus_Click));
-        subSub.Items.Add(MakeItem("Delay −50 ms", null, SubDelayMinus_Click));
-        subSub.Items.Add(MakeItem("Reset Delay (0 ms)", null, SubDelayReset_Click));
-        subSub.Items.Add(new MenuFlyoutSeparator());
-        subSub.Items.Add(MakeItem("Subtitle Font & Style...", "\uE713", SubtitleSettings_Click));
-        menu.Items.Add(subSub);
+        menu.Items.Add(MakeItem("Stop", "\uE71A", Stop_Click, hasMedia));
+        menu.Items.Add(MakeItem("Previous", "\uE892", Prev_Click, hasPlaylist));
+        menu.Items.Add(MakeItem("Next", "\uE893", Next_Click, hasPlaylist));
+        menu.Items.Add(MakeItem("Record", "\uEA3B", null, false));
 
         menu.Items.Add(new MenuFlyoutSeparator());
 
-        // Root menu keeps icons with zero ticks; pure tick-mark toggles live in View submenu
-        menu.Items.Add(MakeItem(
-            _isFullscreen ? "Leave Fullscreen" : "Fullscreen",
-            _isFullscreen ? "\uE73F" : "\uE740",
-            (_, _) => SetFullscreen(!_isFullscreen)));
-
-        var viewSub = new MenuFlyoutSubItem { Text = "View" };
-        var plToggle = new ToggleMenuFlyoutItem { Text = "Playlist", IsChecked = _isPlaylistOpen };
-        plToggle.Click += TogglePlaylist_Click;
-        viewSub.Items.Add(plToggle);
-
-        var minToggle = new ToggleMenuFlyoutItem { Text = "Minimal Interface", IsChecked = _isMinimal };
-        minToggle.Click += (_, _) => SetMinimal(minToggle.IsChecked);
-        viewSub.Items.Add(minToggle);
-
-        var denseToggle = new ToggleMenuFlyoutItem { Text = "Dense Interface", IsChecked = _isDense };
-        denseToggle.Click += (_, _) => SetDense(!_isDense, showOsd: true);
-        viewSub.Items.Add(denseToggle);
-
-        var viewAotToggle = new ToggleMenuFlyoutItem { Text = "Always on Top", IsChecked = _isAlwaysOnTop };
-        viewAotToggle.Click += (_, _) => SetAlwaysOnTop(viewAotToggle.IsChecked);
-        viewSub.Items.Add(viewAotToggle);
-        menu.Items.Add(viewSub);
-
-        menu.Items.Add(MakeItem("Track Synchronization...", "\uE823", TrackSync_Click));
-        menu.Items.Add(MakeItem("Media Information...", "\uE946", MediaInfo_Click));
+        // 2. Audio, Video, Subtitle, Playback
+        menu.Items.Add(BuildAudioContextSubmenu(hasMedia));
+        menu.Items.Add(BuildVideoContextSubmenu(hasVideo));
+        menu.Items.Add(BuildSubtitleContextSubmenu(hasMedia));
+        menu.Items.Add(BuildPlaybackContextSubmenu(playing, hasMedia, hasSeek, hasPlaylist));
 
         menu.Items.Add(new MenuFlyoutSeparator());
 
-        var openSub = new MenuFlyoutSubItem { Text = "Open Media" };
-        openSub.Items.Add(MakeItem("Open File...", "\uE8E5", OpenFile_Click));
-        openSub.Items.Add(MakeItem("Open Folder...", "\uE8B7", OpenFolder_Click));
-        openSub.Items.Add(MakeItem("Open Disc...", "\uE958", OpenDisc_Click));
-        openSub.Items.Add(MakeItem("Open Network Stream...", "\uE774", OpenNetwork_Click));
-        openSub.Items.Add(new MenuFlyoutSeparator());
-        openSub.Items.Add(BuildRecentSubmenu());
-        menu.Items.Add(openSub);
+        // 3. View, Tools, Playlist, Open Media
+        menu.Items.Add(BuildViewContextSubmenu());
+        menu.Items.Add(BuildToolsContextSubmenu());
+        menu.Items.Add(BuildPlaylistContextSubmenu());
+        menu.Items.Add(BuildOpenMediaContextSubmenu());
 
+        menu.Items.Add(new MenuFlyoutSeparator());
+
+        // 4. Quit (shortcut hints intentionally omitted in right-click menu)
         menu.Items.Add(MakeItem("Quit", "\uE7E8", Quit_Click));
         return menu;
+    }
+
+    private MenuFlyoutSubItem BuildAudioContextSubmenu(bool hasMedia)
+    {
+        var sub = new MenuFlyoutSubItem { Text = "Audio" };
+        var audioTrack = CloneTrackSubmenu("Audio Track", _mediaPlayer?.AudioTrackDescription, _mediaPlayer?.AudioTrack ?? -1, id => { _mediaPlayer?.SetAudioTrack(id); RefreshAllDynamicMenus(); if (_currentItem != null) _ = InspectAndShowFormatHudAsync(_currentItem, forceShow: true, audioTrackIdOverride: id); });
+        audioTrack.IsEnabled = hasMedia && (_mediaPlayer?.AudioTrackDescription?.Length ?? 0) > 0;
+        sub.Items.Add(audioTrack);
+        sub.Items.Add(BuildAudioDeviceSubmenu());
+        sub.Items.Add(BuildStereoSubmenu());
+        sub.Items.Add(new MenuFlyoutSeparator());
+        sub.Items.Add(BuildVisualizationsSubmenu());
+        sub.Items.Add(new MenuFlyoutSeparator());
+        sub.Items.Add(MakeItem("Increase Volume", "\uE995", VolUp_Click));
+        sub.Items.Add(MakeItem("Decrease Volume", "\uE993", VolDown_Click));
+        sub.Items.Add(MakeItem(_mediaPlayer?.Mute == true ? "Unmute" : "Mute", "\uE74F", Mute_Click));
+        return sub;
+    }
+
+    private MenuFlyoutSubItem BuildVideoContextSubmenu(bool hasVideo)
+    {
+        var sub = new MenuFlyoutSubItem { Text = "Video" };
+        var videoTrack = CloneTrackSubmenu("Video Track", _mediaPlayer?.VideoTrackDescription, _mediaPlayer?.VideoTrack ?? -1, id => { _mediaPlayer?.SetVideoTrack(id); RefreshAllDynamicMenus(); });
+        videoTrack.IsEnabled = hasVideo;
+        sub.Items.Add(videoTrack);
+        sub.Items.Add(new MenuFlyoutSeparator());
+        sub.Items.Add(MakeCheckItem("Fullscreen", _isFullscreen, ToggleFullscreen_Click));
+        sub.Items.Add(MakeCheckItem("Always Fit Window", _alwaysFitWindow, AlwaysFit_Click, hasVideo));
+        sub.Items.Add(MakeItem("Set as Wallpaper", null, null, false));
+        sub.Items.Add(new MenuFlyoutSeparator());
+        var zoom = BuildZoomSubmenu();
+        zoom.IsEnabled = hasVideo;
+        sub.Items.Add(zoom);
+        var aspect = BuildAspectSubmenu();
+        aspect.IsEnabled = hasVideo;
+        sub.Items.Add(aspect);
+        var crop = BuildCropSubmenu();
+        crop.IsEnabled = hasVideo;
+        sub.Items.Add(crop);
+        sub.Items.Add(new MenuFlyoutSeparator());
+        var deint = BuildDeinterlaceStateSubmenu();
+        deint.IsEnabled = hasVideo;
+        sub.Items.Add(deint);
+        var deintMode = BuildDeinterlaceModeSubmenu();
+        deintMode.IsEnabled = hasVideo;
+        sub.Items.Add(deintMode);
+        sub.Items.Add(new MenuFlyoutSeparator());
+        sub.Items.Add(MakeItem("Take Snapshot", null, Snapshot_Click, hasVideo));
+        return sub;
+    }
+
+    private MenuFlyoutSubItem BuildSubtitleContextSubmenu(bool hasMedia)
+    {
+        var sub = new MenuFlyoutSubItem { Text = "Subtitle" };
+        sub.Items.Add(MakeItem("Add Subtitle File...", null, AddSubtitle_Click));
+        var subTrack = CloneTrackSubmenu("Sub Track", _mediaPlayer?.SpuDescription, _mediaPlayer?.Spu ?? -1, id => { _mediaPlayer?.SetSpu(id); RefreshAllDynamicMenus(); });
+        subTrack.IsEnabled = hasMedia && (_mediaPlayer?.SpuDescription?.Length ?? 0) > 0;
+        sub.Items.Add(subTrack);
+        return sub;
+    }
+
+    private MenuFlyoutSubItem BuildPlaybackContextSubmenu(bool playing, bool hasMedia, bool hasSeek, bool hasPlaylist)
+    {
+        var sub = new MenuFlyoutSubItem { Text = "Playback" };
+        var titles = BuildTitleSubmenu();
+        titles.IsEnabled = hasMedia && (_mediaPlayer?.TitleDescription?.Length ?? 0) > 0;
+        sub.Items.Add(titles);
+        var chapters = BuildChapterSubmenu();
+        chapters.IsEnabled = hasMedia && (_mediaPlayer?.ChapterCount ?? 0) > 0;
+        sub.Items.Add(chapters);
+        var programs = new MenuFlyoutSubItem { Text = "Program", IsEnabled = false };
+        programs.Items.Add(new MenuFlyoutItem { Text = "No programs", IsEnabled = false });
+        sub.Items.Add(programs);
+        var bookmarks = BuildBookmarksSubmenu();
+        bookmarks.IsEnabled = hasMedia;
+        sub.Items.Add(bookmarks);
+        sub.Items.Add(new MenuFlyoutSeparator());
+        sub.Items.Add(BuildRendererSubmenu());
+        sub.Items.Add(new MenuFlyoutSeparator());
+        sub.Items.Add(BuildSpeedSubmenu());
+        sub.Items.Add(new MenuFlyoutSeparator());
+        sub.Items.Add(MakeItem("Jump Forward", "\uE72A", JumpForward_Click, hasSeek));
+        sub.Items.Add(MakeItem("Jump Backward", "\uE72B", JumpBackward_Click, hasSeek));
+        sub.Items.Add(MakeItem("Jump to Specific Time", null, GoToTime_Click));
+        sub.Items.Add(new MenuFlyoutSeparator());
+        sub.Items.Add(MakeItem(playing ? "Pause" : "Play", playing ? "\uE769" : "\uE768", PlayPause_Click));
+        sub.Items.Add(MakeItem("Stop", "\uE71A", Stop_Click, hasMedia));
+        sub.Items.Add(MakeItem("Previous", "\uE892", Prev_Click, hasPlaylist));
+        sub.Items.Add(MakeItem("Next", "\uE893", Next_Click, hasPlaylist));
+        sub.Items.Add(MakeItem("Record", "\uEA3B", null, false));
+        return sub;
+    }
+
+    private MenuFlyoutSubItem BuildViewContextSubmenu()
+    {
+        var sub = new MenuFlyoutSubItem { Text = "View" };
+        sub.Items.Add(MakeItem("Playlist", "\uE8FD", TogglePlaylist_Click));
+        sub.Items.Add(MakeCheckItem("Docked Playlist", true, null, false));
+        sub.Items.Add(new MenuFlyoutSeparator());
+        sub.Items.Add(MakeCheckItem("Always on top", _isAlwaysOnTop, ToggleAlwaysOnTop_Click));
+        sub.Items.Add(new MenuFlyoutSeparator());
+        sub.Items.Add(MakeCheckItem("Minimal Interface", _isMinimal, ToggleMinimal_Click));
+        sub.Items.Add(MakeCheckItem("Dense Interface", _isDense, ToggleDense_Click));
+        sub.Items.Add(MakeCheckItem("Fullscreen Interface", _isFullscreen, ToggleFullscreen_Click));
+        sub.Items.Add(MakeCheckItem("Advanced Controls", _showAdvancedControls, ToggleAdvancedControls_Click));
+        sub.Items.Add(MakeCheckItem("Status Bar", _showStatusBar, ToggleStatusBar_Click));
+        sub.Items.Add(new MenuFlyoutSeparator());
+        var addIf = new MenuFlyoutSubItem { Text = "Add Interface", IsEnabled = false };
+        addIf.Items.Add(new MenuFlyoutItem { Text = "Console", IsEnabled = false });
+        addIf.Items.Add(new MenuFlyoutItem { Text = "Telnet", IsEnabled = false });
+        addIf.Items.Add(new MenuFlyoutItem { Text = "Web", IsEnabled = false });
+        addIf.Items.Add(new MenuFlyoutItem { Text = "Mouse Gestures", IsEnabled = false });
+        sub.Items.Add(addIf);
+        sub.Items.Add(new MenuFlyoutSeparator());
+        sub.Items.Add(MakeItem("VLsub", null, VLsub_Click));
+        return sub;
+    }
+
+    private MenuFlyoutSubItem BuildToolsContextSubmenu()
+    {
+        var sub = new MenuFlyoutSubItem { Text = "Tools" };
+        sub.Items.Add(MakeItem("Effects and Filters", "\uE9E9", ToggleEqualizer_Click));
+        sub.Items.Add(MakeItem("Track Synchronization", null, TrackSync_Click));
+        sub.Items.Add(MakeItem("Media Information", "\uE946", MediaInfo_Click));
+        sub.Items.Add(MakeItem("Codec Information", "\uE946", CodecInfo_Click));
+        sub.Items.Add(MakeItem("VLM Configuration", null, null, false));
+        sub.Items.Add(MakeItem("Program Guide", null, null, false));
+        sub.Items.Add(MakeItem("Messages", "\uE756", Messages_Click));
+        sub.Items.Add(MakeItem("Plugins and extensions", null, null, false));
+        sub.Items.Add(new MenuFlyoutSeparator());
+        sub.Items.Add(MakeItem("Customize Interface...", "\uE90F", null, false));
+        sub.Items.Add(MakeItem("Preferences", "\uE713", SubtitleSettings_Click));
+        return sub;
+    }
+
+    private MenuFlyoutSubItem BuildPlaylistContextSubmenu()
+    {
+        var sub = new MenuFlyoutSubItem { Text = "Playlist" };
+        if (_allItems.Count == 0)
+        {
+            sub.Items.Add(MakeItem("Empty", null, null, false));
+            return sub;
+        }
+        foreach (var item in _allItems)
+        {
+            var target = item;
+            string glyph = item.IsPlaying ? "\uE768" : "\uE8A5";
+            sub.Items.Add(MakeItem(item.Title, glyph, (_, _) => PlayItem(target)));
+        }
+        return sub;
+    }
+
+    private MenuFlyoutSubItem BuildOpenMediaContextSubmenu()
+    {
+        var sub = new MenuFlyoutSubItem { Text = "Open Media" };
+        sub.Items.Add(MakeItem("Open File...", "\uE8E5", OpenFile_Click));
+        sub.Items.Add(MakeItem("Open Folder...", "\uE8B7", OpenFolder_Click));
+        sub.Items.Add(MakeItem("Open Disc...", "\uE958", OpenDisc_Click));
+        sub.Items.Add(MakeItem("Open Network...", "\uE774", OpenNetwork_Click));
+        sub.Items.Add(MakeItem("Open Capture Device...", "\uE714", null, false));
+        return sub;
+    }
+
+    private MenuFlyoutSubItem BuildBookmarksSubmenu()
+    {
+        var sub = new MenuFlyoutSubItem { Text = "Custom Bookmarks" };
+        if (_currentItem != null && _bookmarks.TryGetValue(_currentItem.Source, out var list) && list.Count > 0)
+        {
+            foreach (long ms in list)
+            {
+                long target = ms;
+                var mi = new MenuFlyoutItem { Text = FormatTime(ms) };
+                mi.Click += (_, _) =>
+                {
+                    if (_mediaPlayer != null && _mediaPlayer.Length > 0)
+                    {
+                        _mediaPlayer.Time = Math.Clamp(target, 0, _mediaPlayer.Length);
+                        ShowOsd($"Bookmark: {FormatTime(target)}");
+                    }
+                };
+                sub.Items.Add(mi);
+            }
+            sub.Items.Add(new MenuFlyoutSeparator());
+        }
+        sub.Items.Add(MakeItem("Manage", null, ManageBookmarks_Click));
+        return sub;
+    }
+
+    private MenuFlyoutSubItem BuildRendererSubmenu()
+    {
+        var sub = new MenuFlyoutSubItem { Text = "Renderer" };
+        var local = new ToggleMenuFlyoutItem { Text = "<Local>", IsChecked = _activeRenderer == null };
+        local.Click += RendererLocal_Click;
+        sub.Items.Add(local);
+        sub.Items.Add(new MenuFlyoutSeparator());
+        if (_renderers.Count == 0)
+        {
+            sub.Items.Add(new MenuFlyoutItem { Text = "Scanning...", IsEnabled = false });
+            return sub;
+        }
+        foreach (var r in _renderers)
+        {
+            var item = r;
+            var mi = new ToggleMenuFlyoutItem { Text = r.Name, IsChecked = _activeRenderer?.Name == r.Name };
+            mi.Click += (_, _) =>
+            {
+                _activeRenderer = item;
+                _mediaPlayer?.SetRenderer(item);
+                ShowOsd($"Renderer: {item.Name}");
+                RefreshRendererMenu();
+            };
+            sub.Items.Add(mi);
+        }
+        return sub;
+    }
+
+    private MenuFlyoutSubItem BuildSpeedSubmenu()
+    {
+        var sub = new MenuFlyoutSubItem { Text = "Speed" };
+        sub.Items.Add(MakeItem("Faster", null, SpeedFaster_Click));
+        sub.Items.Add(MakeItem("Faster (fine)", null, SpeedFasterFine_Click));
+        sub.Items.Add(new MenuFlyoutSeparator());
+        sub.Items.Add(MakeItem("Normal Speed", null, SpeedReset_Click));
+        sub.Items.Add(new MenuFlyoutSeparator());
+        sub.Items.Add(MakeItem("Slower (fine)", null, SpeedSlowerFine_Click));
+        sub.Items.Add(MakeItem("Slower", null, SpeedSlower_Click));
+        return sub;
+    }
+
+    private MenuFlyoutSubItem BuildVisualizationsSubmenu()
+    {
+        var sub = new MenuFlyoutSubItem { Text = "Visualizations" };
+        (string Label, string Tag)[] items =
+        {
+            ("Disable", ""),
+            ("Spectrometer", "spectrometer"),
+            ("Scope", "scope"),
+            ("Spectrum", "spectrum"),
+            ("VU meter", "vuMeter"),
+            ("Goom", "goom")
+        };
+        foreach (var (label, tag) in items)
+        {
+            var mi = new ToggleMenuFlyoutItem
+            {
+                Text = label,
+                Tag = tag,
+                IsChecked = string.Equals(_activeVisualization, tag, StringComparison.Ordinal)
+            };
+            mi.Click += Visualization_Click;
+            sub.Items.Add(mi);
+        }
+        return sub;
     }
 
     private MenuFlyoutSubItem BuildTitleSubmenu()
@@ -1490,30 +1703,23 @@ public sealed partial class MainWindow : Window
         return sub;
     }
 
-    private MenuFlyoutSubItem BuildRecentSubmenu()
+    private static MenuFlyoutItem MakeItem(string text, string? glyph, RoutedEventHandler? handler, bool isEnabled = true)
     {
-        var sub = new MenuFlyoutSubItem { Text = "Open Recent Media" };
-        if (_recentMedia.Count == 0)
-        {
-            sub.Items.Add(new MenuFlyoutItem { Text = "No recent media", IsEnabled = false });
-            return sub;
-        }
-        foreach (string path in _recentMedia)
-        {
-            string display = path.Contains("://", StringComparison.Ordinal) ? path : Path.GetFileName(path);
-            string src = path;
-            var mi = new MenuFlyoutItem { Text = display };
-            mi.Click += (_, _) => AddSourcesAndPlay(new[] { src }, playFirst: true);
-            sub.Items.Add(mi);
-        }
-        return sub;
+        var item = new MenuFlyoutItem { Text = text, IsEnabled = isEnabled };
+        if (glyph != null) item.Icon = new FontIcon { Glyph = glyph };
+        if (handler != null) item.Click += handler;
+        return item;
     }
 
-    private static MenuFlyoutItem MakeItem(string text, string? glyph, RoutedEventHandler handler)
+    private static MenuFlyoutItem MakeCheckItem(string text, bool isChecked, RoutedEventHandler? handler, bool isEnabled = true)
     {
-        var item = new MenuFlyoutItem { Text = text };
-        if (glyph != null) item.Icon = new FontIcon { Glyph = glyph };
-        item.Click += handler;
+        var item = new MenuFlyoutItem
+        {
+            Text = text,
+            IsEnabled = isEnabled,
+            Icon = new FontIcon { Glyph = "\uE73E", Opacity = isChecked ? 1 : 0 }
+        };
+        if (handler != null) item.Click += handler;
         return item;
     }
 
@@ -1574,14 +1780,37 @@ public sealed partial class MainWindow : Window
         return sub;
     }
 
-    private MenuFlyoutSubItem BuildDeinterlaceSubmenu()
+    private MenuFlyoutSubItem BuildDeinterlaceStateSubmenu()
     {
         var sub = new MenuFlyoutSubItem { Text = "Deinterlace" };
-        foreach (var opt in DeinterlaceOptions)
+        (string Label, string Tag, int State)[] states =
         {
-            string mode = opt.Mode, label = opt.Label;
-            var mi = new ToggleMenuFlyoutItem { Text = label, IsChecked = mode == _currentDeinterlace };
-            mi.Click += (_, _) => ApplyDeinterlace(mode, label);
+            ("Off", "0", 0),
+            ("Automatic", "-1", -1),
+            ("On", "1", 1)
+        };
+        foreach (var (label, tag, state) in states)
+        {
+            var mi = new ToggleMenuFlyoutItem { Text = label, Tag = tag, IsChecked = _deinterlaceState == state };
+            mi.Click += DeinterlaceState_Click;
+            sub.Items.Add(mi);
+        }
+        return sub;
+    }
+
+    private MenuFlyoutSubItem BuildDeinterlaceModeSubmenu()
+    {
+        var sub = new MenuFlyoutSubItem { Text = "Deinterlace mode" };
+        (string Label, string Mode)[] modes =
+        {
+            ("Auto", "auto"), ("Discard", "discard"), ("Blend", "blend"), ("Mean", "mean"),
+            ("Bob", "bob"), ("Linear", "linear"), ("X", "x"), ("Yadif", "yadif"),
+            ("Yadif (2x)", "yadif2x"), ("Phosphor", "phosphor"), ("Film NTSC (IVTC)", "ivtc")
+        };
+        foreach (var (label, mode) in modes)
+        {
+            var mi = new ToggleMenuFlyoutItem { Text = label, Tag = mode, IsChecked = string.Equals(_deinterlaceMode, mode, StringComparison.Ordinal) };
+            mi.Click += DeinterlaceMode_Click;
             sub.Items.Add(mi);
         }
         return sub;
@@ -2012,6 +2241,8 @@ public sealed partial class MainWindow : Window
         _mediaPlayer.SetAudioTrack(next.Id);
         ShowOsd($"Audio track: {next.Name}");
         RefreshAllDynamicMenus();
+        if (_currentItem != null)
+            _ = InspectAndShowFormatHudAsync(_currentItem, forceShow: true, audioTrackIdOverride: next.Id);
     }
 
     private void CycleSubtitleTrack()
@@ -2460,7 +2691,7 @@ public sealed partial class MainWindow : Window
             UpdateFullscreenBarLayout();
         float targetZ = _isDense ? 12f : 16f;
         float offscreenX = (float)(PlaylistPaneBorder.Width + 24);
-        OsdBadge.Translation = new Vector3(open ? -(float)(PlaylistPaneBorder.Width + 12) : 0f, 0f, 0f);
+        UpdateTopRightHudTranslation();
 
         if (!animate)
         {
@@ -2554,6 +2785,12 @@ public sealed partial class MainWindow : Window
                         _osSettings.Password = val;
                         _osRememberPassword = !string.IsNullOrEmpty(val);
                     }
+                    else if (key.Equals("video.hdrmode", StringComparison.OrdinalIgnoreCase)
+                             && val is "auto" or "never" or "always" or "generate")
+                        _d3d11HdrMode = val;
+                    else if (key.Equals("video.upscalemode", StringComparison.OrdinalIgnoreCase)
+                             && val is "linear" or "point" or "processor" or "super")
+                        _d3d11UpscaleMode = val;
                 }
             }
         }
@@ -2584,6 +2821,8 @@ public sealed partial class MainWindow : Window
                 lines.Add($"os.username={_osSettings.Username}");
             if (_osRememberPassword && !string.IsNullOrEmpty(_osSettings.Password))
                 lines.Add($"os.password={_osSettings.Password}");
+            lines.Add($"video.hdrmode={_d3d11HdrMode}");
+            lines.Add($"video.upscalemode={_d3d11UpscaleMode}");
             File.WriteAllLines(SettingsFilePath, lines);
         }
         catch { }
@@ -3037,9 +3276,56 @@ public sealed partial class MainWindow : Window
         };
         root.Children.Add(marginBox);
 
+        // --- Section: Video Output (Direct3D11 — HDR & Upscaling) ---
+        root.Children.Add(new Border
+        {
+            Height = 1,
+            Margin = new Thickness(0, 4, 0, 0),
+            Background = new SolidColorBrush(ColorHelper.FromArgb(40, 160, 160, 160))
+        });
+        root.Children.Add(new TextBlock { Text = "Video Output (Direct3D11 — HDR & Upscaling)", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+
+        var (nvTrueHdrOk, nvReason) = DisplayHdrInfo.DetectNvidiaTrueHdrSupport();
+        var hdrOptions = new[]
+        {
+            ("Auto (match display / Hable HDR→SDR tone map)", "auto", true),
+            ("Never output HDR (force SDR + Hable tone map)", "never", true),
+            ("Always output HDR (BT.2020 / PQ)", "always", true),
+            (nvTrueHdrOk
+                ? "Generate HDR from SDR (NVIDIA RTX True HDR)"
+                : $"Generate HDR from SDR ({nvReason})", "generate", nvTrueHdrOk)
+        };
+        var hdrCombo = new ComboBox { Header = "HDR output mode", HorizontalAlignment = HorizontalAlignment.Stretch };
+        int hdrIdx = 0;
+        for (int i = 0; i < hdrOptions.Length; i++)
+        {
+            hdrCombo.Items.Add(new ComboBoxItem { Content = hdrOptions[i].Item1, IsEnabled = hdrOptions[i].Item3 });
+            if (hdrOptions[i].Item3 && string.Equals(hdrOptions[i].Item2, _d3d11HdrMode, StringComparison.OrdinalIgnoreCase))
+                hdrIdx = i;
+        }
+        hdrCombo.SelectedIndex = hdrIdx;
+        root.Children.Add(hdrCombo);
+
+        var upscaleOptions = new[]
+        {
+            ("Linear Sampler (default)", "linear"),
+            ("Point Sampler", "point"),
+            ("Video Processor", "processor"),
+            ("Super Resolution (hardware)", "super")
+        };
+        var upscaleCombo = new ComboBox { Header = "Video upscaling mode", HorizontalAlignment = HorizontalAlignment.Stretch };
+        int upIdx = 0;
+        for (int i = 0; i < upscaleOptions.Length; i++)
+        {
+            upscaleCombo.Items.Add(upscaleOptions[i].Item1);
+            if (string.Equals(upscaleOptions[i].Item2, _d3d11UpscaleMode, StringComparison.OrdinalIgnoreCase)) upIdx = i;
+        }
+        upscaleCombo.SelectedIndex = upIdx;
+        root.Children.Add(upscaleCombo);
+
         root.Children.Add(new TextBlock
         {
-            Text = "Applies instantly (briefly reloads playback at the current time). Note: .ass/.ssa subtitles keep their embedded styling.",
+            Text = "Applies instantly (briefly reloads playback at the current time). Note: .ass/.ssa subtitles keep their embedded styling; HDR passthrough and True HDR depend on SwapChainPanel format and GPU driver support (Dolby Vision Profile 5 needs LibVLC 4.0).",
             TextWrapping = TextWrapping.Wrap,
             FontSize = 11.5,
             Opacity = 0.72
@@ -3073,7 +3359,7 @@ public sealed partial class MainWindow : Window
         {
             var dlg = new ContentDialog
             {
-                Title = "Subtitles / OSD Preferences",
+                Title = "Preferences — Subtitles / OSD & Video HDR",
                 Content = scroller,
                 PrimaryButtonText = "Apply",
                 SecondaryButtonText = "Reset Defaults",
@@ -3089,8 +3375,10 @@ public sealed partial class MainWindow : Window
         {
             var defaults = new SubtitleSettings();
             CopySubtitleSettings(defaults, _subSettings);
+            _d3d11HdrMode = "auto";
+            _d3d11UpscaleMode = "linear";
             SaveSettings();
-            ReloadLibVlcWithSubtitleSettings();
+            ReloadLibVlcWithSubtitleSettings("Preferences reset to defaults");
         }
         else if (res == ContentDialogResult.Primary)
         {
@@ -3098,9 +3386,16 @@ public sealed partial class MainWindow : Window
             draft.PreferredLanguage = langBox.Text?.Trim() ?? "";
             draft.Encoding = encCombo.SelectedIndex >= 0 ? encOptions[encCombo.SelectedIndex].Item2 : "";
             draft.MarginPx = double.IsNaN(marginBox.Value) ? 0 : (int)Math.Round(marginBox.Value);
+            string newHdr = hdrCombo.SelectedIndex >= 0 && hdrOptions[hdrCombo.SelectedIndex].Item3
+                ? hdrOptions[hdrCombo.SelectedIndex].Item2
+                : "auto";
+            string newUp = upscaleCombo.SelectedIndex >= 0 ? upscaleOptions[upscaleCombo.SelectedIndex].Item2 : "linear";
+            bool videoChanged = newHdr != _d3d11HdrMode || newUp != _d3d11UpscaleMode;
+            _d3d11HdrMode = newHdr;
+            _d3d11UpscaleMode = newUp;
             CopySubtitleSettings(draft, _subSettings);
             SaveSettings();
-            ReloadLibVlcWithSubtitleSettings();
+            ReloadLibVlcWithSubtitleSettings(videoChanged ? $"Video: HDR={newHdr}, Upscale={newUp}" : null);
         }
     }
 
@@ -3212,8 +3507,7 @@ public sealed partial class MainWindow : Window
         ApplyPlaylistCardMargin();
         PlaylistPaneBorder.CornerRadius = new CornerRadius(dense ? 10 : 12);
         PlaylistPaneBorder.Translation = new Vector3(_isPlaylistOpen ? 0f : (float)(PlaylistPaneBorder.Width + 24), 0f, dense ? 12f : 16f);
-        if (_isPlaylistOpen)
-            OsdBadge.Translation = new Vector3(-(float)(PlaylistPaneBorder.Width + 12), 0f, 0f);
+        UpdateTopRightHudTranslation();
         PlaylistPaneBorder.Padding = dense ? new Thickness(8, 6, 8, 8) : new Thickness(12, 10, 12, 12);
         PlaylistPaneGrid.RowSpacing = dense ? 4 : 8;
         PlaylistHeaderText.FontSize = dense ? 15 : 20;
@@ -3262,7 +3556,7 @@ public sealed partial class MainWindow : Window
     {
         if (_mediaPlayer == null) return;
 
-        PopulateTrackSub(AudioTrackMenu, _mediaPlayer.AudioTrackDescription, _mediaPlayer.AudioTrack, "AudioTrack", "No audio tracks", id => { _mediaPlayer.SetAudioTrack(id); RefreshStereoModeMenu(); });
+        PopulateTrackSub(AudioTrackMenu, _mediaPlayer.AudioTrackDescription, _mediaPlayer.AudioTrack, "AudioTrack", "No audio tracks", id => { _mediaPlayer.SetAudioTrack(id); RefreshStereoModeMenu(); if (_currentItem != null) _ = InspectAndShowFormatHudAsync(_currentItem, forceShow: true, audioTrackIdOverride: id); });
         AudioTrackMenu.IsEnabled = _mediaPlayer.Media != null && _currentItem != null && _mediaPlayer.AudioTrackDescription.Length > 0;
         RefreshStereoModeMenu();
         PopulateTrackSub(VideoTrackMenu, _mediaPlayer.VideoTrackDescription, _mediaPlayer.VideoTrack, "VideoTrack", "No video tracks", id => _mediaPlayer.SetVideoTrack(id));
@@ -3740,22 +4034,194 @@ public sealed partial class MainWindow : Window
         await ShowDialogAsync("Help", panel, null, "Close");
     }
 
+    private static readonly HttpClient UpdateHttp = CreateUpdateClient();
+    private static HttpClient CreateUpdateClient()
+    {
+        var c = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+        c.DefaultRequestHeaders.UserAgent.ParseAdd("VlcWinUI");
+        c.DefaultRequestHeaders.Accept.Add(new System.Net.Http.Headers.MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
+        return c;
+    }
+
     private async void CheckUpdates_Click(object sender, RoutedEventArgs e)
     {
-        var ver = typeof(MainWindow).Assembly.GetName().Version;
-        string verText = ver != null ? $"{ver.Major}.{ver.Minor}.{ver.Build}" : "1.0.1";
-        var panel = new StackPanel { Spacing = 8, MaxWidth = 400 };
-        panel.Children.Add(new TextBlock
+        var asmVer = typeof(MainWindow).Assembly.GetName().Version;
+        var currentVer = asmVer != null ? new Version(asmVer.Major, asmVer.Minor, Math.Max(0, asmVer.Build)) : new Version(1, 0, 0);
+        string currentText = $"{currentVer.Major}.{currentVer.Minor}.{currentVer.Build}";
+
+        var panel = new StackPanel { Spacing = 10, Width = 440 };
+        var statusText = new TextBlock
         {
-            Text = $"Current version: VLC WinUI {verText} (LibVLC 3.0.24).\n\nBecause this GitHub repository is private, check releases directly in your browser:",
+            Text = $"Checking for updates... (Current: VLC WinUI {currentText})",
             TextWrapping = TextWrapping.Wrap
-        });
-        panel.Children.Add(new HyperlinkButton
+        };
+        var progress = new ProgressBar { IsIndeterminate = true, Minimum = 0, Maximum = 100 };
+        var notesScroll = new ScrollViewer { MaxHeight = 160, Visibility = Visibility.Collapsed };
+        var notesText = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = 12, Foreground = GetThemeBrush("TextFillColorSecondaryBrush") };
+        notesScroll.Content = notesText;
+        var actionRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Visibility = Visibility.Collapsed };
+        var installBtn = new Button { Content = "Download & Install", Style = Application.Current.Resources["AccentButtonStyle"] as Style, Visibility = Visibility.Collapsed };
+        var linkBtn = new HyperlinkButton
         {
-            Content = "Open GitHub Releases",
+            Content = "View Releases on GitHub",
             NavigateUri = new Uri("https://github.com/rahulp73/vlc-winui/releases")
-        });
-        await ShowDialogAsync("Check for Updates", panel, null, "Close");
+        };
+        actionRow.Children.Add(installBtn);
+        actionRow.Children.Add(linkBtn);
+
+        panel.Children.Add(statusText);
+        panel.Children.Add(progress);
+        panel.Children.Add(notesScroll);
+        panel.Children.Add(actionRow);
+
+        string? assetUrl = null;
+        string? assetName = null;
+        long assetSize = 0;
+
+        var dialog = new ContentDialog
+        {
+            Title = "Check for Updates",
+            Content = panel,
+            CloseButtonText = "Close",
+            XamlRoot = RootGrid.XamlRoot,
+            RequestedTheme = RootGrid.ActualTheme
+        };
+
+        installBtn.Click += async (_, _) =>
+        {
+            if (string.IsNullOrWhiteSpace(assetUrl)) return;
+            installBtn.IsEnabled = false;
+            dialog.IsPrimaryButtonEnabled = false;
+            progress.Visibility = Visibility.Visible;
+            progress.IsIndeterminate = assetSize <= 0;
+            progress.Value = 0;
+
+            try
+            {
+                string fileName = string.IsNullOrWhiteSpace(assetName) ? "VLC-WinUI-Update-Setup.exe" : assetName;
+                string tempPath = Path.Combine(Path.GetTempPath(), fileName);
+                using var resp = await UpdateHttp.GetAsync(assetUrl, HttpCompletionOption.ResponseHeadersRead);
+                resp.EnsureSuccessStatusCode();
+                long total = resp.Content.Headers.ContentLength ?? assetSize;
+                if (total > 0) progress.IsIndeterminate = false;
+
+                await using (var src = await resp.Content.ReadAsStreamAsync())
+                await using (var dst = File.Create(tempPath))
+                {
+                    byte[] buf = new byte[81920];
+                    long received = 0;
+                    long lastUiUpdate = 0;
+                    int n;
+                    while ((n = await src.ReadAsync(buf)) > 0)
+                    {
+                        await dst.WriteAsync(buf.AsMemory(0, n));
+                        received += n;
+                        long now = Environment.TickCount64;
+                        if (now - lastUiUpdate > 80)
+                        {
+                            lastUiUpdate = now;
+                            if (total > 0)
+                            {
+                                progress.Value = (double)received / total * 100.0;
+                                statusText.Text = $"Downloading {fileName}: {received / 1048576.0:0.0} / {total / 1048576.0:0.0} MB";
+                            }
+                            else
+                                statusText.Text = $"Downloading {fileName}: {received / 1048576.0:0.0} MB";
+                        }
+                    }
+                }
+
+                statusText.Text = "Starting installer...";
+                progress.Value = 100;
+                Process.Start(new ProcessStartInfo(tempPath) { UseShellExecute = true });
+                dialog.Hide();
+                Close();
+            }
+            catch (Exception ex)
+            {
+                statusText.Text = $"Download failed: {ex.Message}";
+                installBtn.IsEnabled = true;
+                progress.Visibility = Visibility.Collapsed;
+            }
+        };
+
+        dialog.Opened += async (_, _) =>
+        {
+            try
+            {
+                using var cts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(15));
+                using var resp = await UpdateHttp.GetAsync("https://api.github.com/repos/rahulp73/vlc-winui/releases/latest", cts.Token);
+                resp.EnsureSuccessStatusCode();
+                string json = await resp.Content.ReadAsStringAsync(cts.Token);
+                using var doc = JsonDocument.Parse(json);
+                var rootEl = doc.RootElement;
+
+                string tag = rootEl.TryGetProperty("tag_name", out var tp) ? tp.GetString() ?? "" : "";
+                string htmlUrl = rootEl.TryGetProperty("html_url", out var hp) ? hp.GetString() ?? "" : "";
+                string body = rootEl.TryGetProperty("body", out var bp) ? bp.GetString() ?? "" : "";
+                if (Uri.TryCreate(htmlUrl, UriKind.Absolute, out var releaseUri))
+                    linkBtn.NavigateUri = releaseUri;
+
+                if (rootEl.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var a in assets.EnumerateArray())
+                    {
+                        string name = a.TryGetProperty("name", out var np) ? np.GetString() ?? "" : "";
+                        if (!name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) continue;
+                        assetName = name;
+                        assetUrl = a.TryGetProperty("browser_download_url", out var up) ? up.GetString() : null;
+                        assetSize = a.TryGetProperty("size", out var sp) && sp.TryGetInt64(out long sz) ? sz : 0;
+                        break;
+                    }
+                }
+
+                string cleanVer = tag.TrimStart('v', 'V');
+                bool parsed = Version.TryParse(cleanVer, out var latestVer);
+                if (parsed && latestVer != null)
+                {
+                    var normLatest = new Version(latestVer.Major, latestVer.Minor, Math.Max(0, latestVer.Build));
+                    if (normLatest > currentVer)
+                    {
+                        string sizeText = assetSize > 0 ? $" ({assetSize / 1048576.0:0.0} MB)" : "";
+                        statusText.Text = $"Update available: VLC WinUI {tag}{sizeText}\nCurrent version: {currentText}";
+                        if (!string.IsNullOrWhiteSpace(body))
+                        {
+                            notesText.Text = body;
+                            notesScroll.Visibility = Visibility.Visible;
+                        }
+                        if (!string.IsNullOrWhiteSpace(assetUrl))
+                        {
+                            installBtn.Content = $"Download & Install{sizeText}";
+                            installBtn.Visibility = Visibility.Visible;
+                        }
+                        linkBtn.Content = "Release Notes";
+                    }
+                    else
+                    {
+                        statusText.Text = $"You're up to date!\nCurrent version: VLC WinUI {currentText} (Latest: {tag})";
+                    }
+                }
+                else
+                {
+                    statusText.Text = $"Latest release on GitHub: {tag}\nCurrent version: {currentText}";
+                }
+            }
+            catch (Exception ex)
+            {
+                statusText.Text = $"Could not check for updates: {ex.Message}\nCurrent version: VLC WinUI {currentText}";
+            }
+            finally
+            {
+                progress.IsIndeterminate = false;
+                progress.Visibility = Visibility.Collapsed;
+                actionRow.Visibility = Visibility.Visible;
+            }
+        };
+
+        _isDialogOpen = true;
+        if (_isFullscreen) SetFullscreenControlsVisible(true);
+        try { await dialog.ShowAsync(); }
+        finally { _isDialogOpen = false; }
     }
 
     private async void About_Click(object sender, RoutedEventArgs e)
@@ -3839,6 +4305,7 @@ public sealed partial class MainWindow : Window
     private void ShowOsd(string message)
     {
         OsdText.Text = message;
+        UpdateOsdOffsetForFormatHud();
         OsdBadge.Opacity = 1;
         _osdHideTimer.Stop();
         _osdHideTimer.Start();
@@ -3918,6 +4385,7 @@ public sealed partial class MainWindow : Window
         ResumeTimeHint.Text = $"({FormatTime(target)})";
         ResumeBanner.Opacity = 1;
         ResumeBanner.IsHitTestVisible = true;
+        UpdateTopRightHudTranslation();
         _resumeHideTimer.Stop();
         _resumeHideTimer.Start();
     }
@@ -3931,6 +4399,174 @@ public sealed partial class MainWindow : Window
         {
             ResumeBanner.Opacity = 0;
             ResumeBanner.IsHitTestVisible = false;
+        }
+        UpdateTopRightHudTranslation();
+    }
+
+    private void UpdateTopRightHudTranslation()
+    {
+        if (TopRightHud == null) return;
+        float x = _isPlaylistOpen ? -(float)(PlaylistPaneBorder.Width + 12) : 0f;
+        float y = (ResumeBanner != null && ResumeBanner.Opacity > 0) ? 42f : 0f;
+        TopRightHud.Translation = new Vector3(x, y, 0f);
+        UpdateOsdOffsetForFormatHud();
+    }
+
+    private void UpdateOsdOffsetForFormatHud()
+    {
+        if (OsdBadge == null || FormatHudPanel == null) return;
+        if (FormatHudPanel.Opacity > 0 && FormatHudPanel.ActualHeight > 0)
+            OsdBadge.Translation = new Vector3(0f, (float)FormatHudPanel.ActualHeight + 8f, 0f);
+        else
+            OsdBadge.Translation = Vector3.Zero;
+    }
+
+    private async Task InspectAndShowFormatHudAsync(PlaylistItem item, bool forceShow, int? audioTrackIdOverride = null)
+    {
+        string source = item.Source;
+        ContainerFormatInfo info;
+        if (_formatInspectedSource == source && _currentFormatInfo != null)
+        {
+            info = _currentFormatInfo;
+        }
+        else if (!item.IsNetworkUri && File.Exists(source))
+        {
+            info = await Task.Run(() => MediaFormatInspector.Inspect(source));
+            if (_isDisposed || _currentItem?.Source != source) return;
+            _currentFormatInfo = info;
+            _formatInspectedSource = source;
+        }
+        else
+        {
+            info = new ContainerFormatInfo();
+            _currentFormatInfo = info;
+            _formatInspectedSource = source;
+        }
+
+        if (_isDisposed || _mediaPlayer == null || _currentItem?.Source != source) return;
+
+        // Give LibVLC a moment on fresh playback start to populate track codec/channel info
+        if (!forceShow && (_mediaPlayer.Media?.Tracks == null || _mediaPlayer.Media.Tracks.Length == 0))
+        {
+            await Task.Delay(350);
+            if (_isDisposed || _mediaPlayer == null || _currentItem?.Source != source) return;
+        }
+
+        if (!forceShow && _formatHudShownForSource == source) return;
+        _formatHudShownForSource = source;
+
+        // 1. Video dynamic range section (DOLBY VISION / HDR10 / HLG / SDR + live Windows HDR state)
+        bool hasVideo = _mediaPlayer.VideoTrackCount > 0 && string.IsNullOrEmpty(_activeVisualization);
+        bool? monitorHdrOn = hasVideo ? DisplayHdrInfo.IsWindowMonitorHdrEnabled(_hwnd) : null;
+        bool forcedSdr = string.Equals(_d3d11HdrMode, "never", StringComparison.OrdinalIgnoreCase);
+        bool hdrOutputActive = !forcedSdr && (monitorHdrOn == true || string.Equals(_d3d11HdrMode, "always", StringComparison.OrdinalIgnoreCase));
+
+        if (hasVideo && info.IsHdr)
+        {
+            HdrBadgeTitle.Text = info.HdrLabel;
+            string outState = hdrOutputActive
+                ? "PASSTHROUGH"
+                : (monitorHdrOn == false || forcedSdr ? "TONE-MAPPED → SDR" : "");
+            HdrBadgeSub.Text = string.IsNullOrEmpty(outState)
+                ? info.HdrSubLabel
+                : (string.IsNullOrEmpty(info.HdrSubLabel) ? outState : $"{info.HdrSubLabel} · {outState}");
+            HdrBadgeSub.Visibility = string.IsNullOrWhiteSpace(HdrBadgeSub.Text) ? Visibility.Collapsed : Visibility.Visible;
+            FormatHudPanel.BorderBrush = new SolidColorBrush(info.IsDolbyVision
+                ? ColorHelper.FromArgb(210, 255, 255, 255)
+                : ColorHelper.FromArgb(hdrOutputActive ? (byte)220 : (byte)160, 224, 177, 90));
+            HdrBadge.Visibility = Visibility.Visible;
+        }
+        else if (hasVideo)
+        {
+            HdrBadgeTitle.Text = "SDR";
+            bool autoHdr = string.Equals(_d3d11HdrMode, "generate", StringComparison.OrdinalIgnoreCase)
+                           && monitorHdrOn == true
+                           && DisplayHdrInfo.DetectNvidiaTrueHdrSupport().Supported;
+            HdrBadgeSub.Text = autoHdr ? "TRUE HDR" : "";
+            HdrBadgeSub.Visibility = autoHdr ? Visibility.Visible : Visibility.Collapsed;
+            FormatHudPanel.BorderBrush = new SolidColorBrush(autoHdr
+                ? ColorHelper.FromArgb(200, 224, 177, 90)
+                : ColorHelper.FromArgb(72, 255, 255, 255));
+            HdrBadge.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            FormatHudPanel.BorderBrush = new SolidColorBrush(ColorHelper.FromArgb(72, 255, 255, 255));
+            HdrBadge.Visibility = Visibility.Collapsed;
+        }
+
+        // 2. Audio format pill (matches active audio track + container Atmos/TrueHD/DTS metadata)
+        int activeAudioId = audioTrackIdOverride ?? _mediaPlayer.AudioTrack;
+        bool showAudio = false;
+        if (activeAudioId != -1)
+        {
+            string vlcCodec = "";
+            string? vlcDesc = null;
+            uint vlcCh = 0;
+            int activeAudioOrd = -1;
+            var tracks = _mediaPlayer.Media?.Tracks;
+            if (tracks != null)
+            {
+                int ord = 0;
+                foreach (var tr in tracks)
+                {
+                    if (tr.TrackType != TrackType.Audio) continue;
+                    if (activeAudioId == tr.Id || (activeAudioOrd < 0 && activeAudioId <= 0))
+                    {
+                        vlcCodec = DecodeFourCc(tr.Codec);
+                        vlcDesc = tr.Description;
+                        vlcCh = tr.Data.Audio.Channels;
+                        activeAudioOrd = ord;
+                        if (activeAudioId == tr.Id) break;
+                    }
+                    ord++;
+                }
+            }
+            ContainerAudioInfo? cAudio = null;
+            if (activeAudioOrd >= 0 && activeAudioOrd < info.AudioTracks.Count)
+                cAudio = info.AudioTracks[activeAudioOrd];
+            else if (info.AudioTracks.Count == 1)
+                cAudio = info.AudioTracks[0];
+
+            // Include AudioTrackDescription label (often holds "Atmos" / "DTS-HD MA" hints from MKV)
+            if (_mediaPlayer.AudioTrackDescription != null)
+            {
+                foreach (var td in _mediaPlayer.AudioTrackDescription)
+                {
+                    if (td.Id == activeAudioId && !string.IsNullOrWhiteSpace(td.Name))
+                    {
+                        vlcDesc = $"{vlcDesc} {td.Name}".Trim();
+                        break;
+                    }
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(vlcCodec) || cAudio != null)
+            {
+                var (title, chLabel) = MediaFormatInspector.FormatAudioBadge(vlcCodec, vlcDesc, vlcCh, cAudio);
+                AudioBadgeTitle.Text = title;
+                AudioBadgeChannelsText.Text = chLabel;
+                AudioBadgeChannels.Visibility = string.IsNullOrEmpty(chLabel) ? Visibility.Collapsed : Visibility.Visible;
+                showAudio = true;
+            }
+        }
+        AudioBadge.Visibility = showAudio ? Visibility.Visible : Visibility.Collapsed;
+        FormatHudDivider.Visibility = (HdrBadge.Visibility == Visibility.Visible && showAudio)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+
+        if (HdrBadge.Visibility == Visibility.Visible || showAudio)
+        {
+            FormatHudPanel.Opacity = 1;
+            FormatHudPanel.UpdateLayout();
+            UpdateTopRightHudTranslation();
+            _formatHudTimer.Stop();
+            _formatHudTimer.Start();
+        }
+        else
+        {
+            FormatHudPanel.Opacity = 0;
+            OsdBadge.Translation = Vector3.Zero;
         }
     }
 
@@ -3961,6 +4597,7 @@ public sealed partial class MainWindow : Window
         _blankCursor?.Dispose();
         _fsHideTimer.Stop();
         _osdHideTimer.Stop();
+        _formatHudTimer.Stop();
         _resumeHideTimer.Stop();
         _dwmTransitionRestoreTimer.Stop();
         StopRendererDiscovery();
